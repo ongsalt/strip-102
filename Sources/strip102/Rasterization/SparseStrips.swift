@@ -4,31 +4,55 @@ import Synchronization
 let TILE_SIZE: Int = 4
 let WIDE_TILE_WIDTH: Int = 256
 
-class SparseStripRenderer {
-  let coreCount: Int
+struct StripSlice: Sendable {
+  var worker: UInt16
+  var start: Int32
+  var count: Int32
+}
 
-  /// one arena per worker thread: allocation is single-threaded by construction, and all
-  /// frees happen on the render thread while workers are idle, so no locking anywhere
-  let coverageArenas: [CoverageArena]
+// so less malloc/free
+final class WorkerContext: @unchecked Sendable {
+  // per-op scratch (cleared at the start of each op, keeping capacity)
+  var tiles: [Tile] = []
+  var rowBackgrounds: [Int] = []
 
-  /// per-worker scratch, allocated once and reused every frame; kept out of the arenas so
-  /// it is never zeroed on handout — generateStrips zeroes the slice it needs per strip
-  let scratchBuffers: [UnsafeMutableBufferPointer<Float>]
+  // per-frame storage (cleared at the end of `push`, keeping capacity)
+  var strips: [Strip] = []
+  let coverageArena: CoverageArena
 
-  init(threads: Int) {
-    coreCount = threads
-    coverageArenas = (0..<coreCount).map { _ in
-      CoverageArena(tileCount: 1024 * 128)
-    }
-    scratchBuffers = (0..<coreCount).map { _ in
-      .allocate(capacity: TILE_SIZE * TILE_SIZE * 1024)
+  init(tileCapacity: Int = 1024 * 128) {
+    self.coverageArena = CoverageArena(tileCount: tileCapacity)
+    self.tiles.reserveCapacity(1024)
+    self.strips.reserveCapacity(1024)
+  }
+
+  func resetOp(yTileCount: Int) {
+    tiles.removeAll(keepingCapacity: true)
+    guard yTileCount > 0 else { return }
+    if rowBackgrounds.count < yTileCount {
+      rowBackgrounds = [Int](repeating: 0, count: yTileCount)
+    } else {
+      rowBackgrounds.withUnsafeMutableBufferPointer { buf in
+        buf.extracting(0..<yTileCount).update(repeating: 0)
+      }
     }
   }
 
-  deinit {
-    for buffer in scratchBuffers {
-      buffer.deallocate()
-    }
+  func resetFrame() {
+    strips.removeAll(keepingCapacity: true)
+    coverageArena.reset()
+  }
+}
+
+class SparseStripRenderer {
+  let coreCount: Int
+  let workers: [WorkerContext]
+  /// reused per-frame index mapping each op `i` to its slice in `workers[slice.worker].strips`
+  private var opStrips: [StripSlice] = []
+
+  init(threads: Int) {
+    coreCount = threads
+    workers = (0..<coreCount).map { _ in WorkerContext() }
   }
 
   // the renderer should also own pixels storage tho
@@ -39,29 +63,41 @@ class SparseStripRenderer {
     height: Int
   ) {
     defer {
-      for arena in coverageArenas {
-        arena.reset()
+      for worker in workers {
+        worker.resetFrame()
       }
     }
 
+    let yTileCount = (height + TILE_SIZE - 1) / TILE_SIZE
+    if opStrips.count < ops.count {
+      opStrips = [StripSlice](
+        repeating: StripSlice(worker: 0, start: 0, count: 0), count: ops.count)
+    }
+
     // 1 path -> many line -> = tile -> less strip
+    // parallel: rasterize every op into its worker's reusable context
+    let workers = self.workers
+    opStrips.withUnsafeMutableBufferPointer { slices in
+      nonisolated(unsafe) let slices = slices
+      parallelFor(count: ops.count, threads: coreCount) { i, thread in
+        let worker = workers[thread]
+        worker.resetOp(yTileCount: yTileCount)
 
-    // parallel: rasterize every op, each worker allocating from its own arena
-    let entries = (0..<ops.count).parallelMap(threads: coreCount) { [self] i, thread in
-      let arena = coverageArenas[thread]
-      let scratchBuffer = scratchBuffers[thread]
+        let lines = ops[unchecked: i].path.breakIntoLines(
+          transform: ops[unchecked: i].transform, tolerance: 0.1)
+        // tiles with line on it
+        generateTiles(lines: lines, width: width, height: height, into: worker)
 
-      let lines = ops[unchecked: i].path.breakIntoLines(
-        transform: ops[unchecked: i].transform, tolerance: 0.1)
-      // tiles with line on it
-      let tileSet = generateTiles(lines: lines, width: width, height: height)
-
-      return generateStrips(
-        tiles: tileSet.tiles.span,
-        rowBackgrounds: tileSet.rowBackgrounds,
-        arena: arena,
-        scratchBuffer: scratchBuffer
-      )
+        let start = worker.strips.count
+        generateStrips(
+          tiles: worker.tiles, rowBackgrounds: worker.rowBackgrounds,
+          arena: worker.coverageArena, into: &worker.strips)
+        slices[i] = StripSlice(
+          worker: UInt16(thread),
+          start: Int32(start),
+          count: Int32(worker.strips.count - start)
+        )
+      }
     }
 
     // generate per WideTile (screen space) draw commands ??
@@ -71,7 +107,8 @@ class SparseStripRenderer {
     let wideTileCommands = generateWideTileCommands(
       width: width,
       height: height,
-      strips: entries.span,
+      stripSlices: opStrips.span.extracting(0..<ops.count),
+      workers: workers,
       ops: ops,
       tileSize: TILE_SIZE,
       threads: coreCount
@@ -115,13 +152,6 @@ struct Strip: @unchecked Sendable {
   var shouldFillLeft: Bool
 }
 
-struct TileSet {
-  var tiles: [Tile]
-  /// winding each visible tile row starts with, accumulated from the row-top crossings
-  /// that happen left of the viewport, keyed by y (tile unit)
-  var rowBackgrounds: [Int]
-}
-
 /// floor division, so negative coordinates bin into negative tiles instead of
 /// truncating into tile 0
 @inline(__always)
@@ -129,11 +159,9 @@ private func tileIndex(_ v: Float) -> Int {
   Int((v / Float(TILE_SIZE)).rounded(.down))
 }
 
-func generateTiles(lines: consuming [Line], width: Int, height: Int) -> TileSet {
-  var tiles: [Tile] = []
+private func generateTiles(lines: consuming [Line], width: Int, height: Int, into worker: WorkerContext) {
   let xTileCount = (width + TILE_SIZE - 1) / TILE_SIZE
   let yTileCount = (height + TILE_SIZE - 1) / TILE_SIZE
-  var rowBackgrounds = [Int](repeating: 0, count: yTileCount)
 
   for line in lines {
     // print(line)
@@ -166,7 +194,7 @@ func generateTiles(lines: consuming [Line], width: Int, height: Int) -> TileSet 
         if x < 0 {
           // offscreen left still decides the winding the visible part of the row starts with
           if hasWinding {
-            rowBackgrounds[y] += xBinnedLine.direction > 0 ? 1 : -1
+            worker.rowBackgrounds[y] += xBinnedLine.direction > 0 ? 1 : -1
           }
           continue
         }
@@ -179,33 +207,29 @@ func generateTiles(lines: consuming [Line], width: Int, height: Int) -> TileSet 
           line: xBinnedLine,
           hasWinding: hasWinding
         )
-        tiles.append(tile)
+        worker.tiles.append(tile)
         // print(" > \(tile)")
       }
     }
   }
 
-  tiles.sort { a, b in
+  worker.tiles.sort { a, b in
     if a.y == b.y {
       return a.x < b.x
     }
     return a.y < b.y
   }
-
-  return TileSet(tiles: tiles, rowBackgrounds: rowBackgrounds)
 }
 
-/// Long-lived coverage storage behaving like a real allocator: regions are carved from
-/// slabs via a first-fit free list and handed back with `free`. When nothing fits, a new
-/// (bigger) slab is chained instead of reallocating, so handed-out regions never move.
-/// Deliberately not thread-safe — each worker owns one arena for allocation, and frees
-/// only happen on the render thread while the workers are idle.
+/// Per-worker bump arena for coverage storage. Regions are carved sequentially from
+/// slabs without zeroing (`computeCoverage4` overwrites every column), and `reset()`
+/// rewinds the cursor in O(1) at the end of the frame.
 final class CoverageArena {
   private var slabs: [UnsafeMutableBufferPointer<Float>] = []
+  private var slabIndex = 0
+  private var cursor = 0
   /// tile capacity of the next slab; doubles on every grow to amortize
   private var nextSlabTileCount: Int
-  /// disjoint free regions, sorted by address, adjacent ones coalesced
-  private var freeRegions: [UnsafeMutableBufferPointer<Float>] = []
 
   init(tileCount: Int = 1024 * 32) {
     nextSlabTileCount = tileCount
@@ -227,65 +251,41 @@ final class CoverageArena {
       capacity: nextSlabTileCount * TILE_SIZE * TILE_SIZE)
     nextSlabTileCount *= 2
     slabs.append(slab)
-    free(UnsafeBufferPointer(slab))
   }
 
-  // each coverage is column major for simd4
+  // each coverage is column major for simd4; caller must overwrite all elements
   func allocate(_ width: Int) -> UnsafeMutableBufferPointer<Float> {
     let count = width * TILE_SIZE * TILE_SIZE
-
-    // first fit
-    for (i, region) in freeRegions.enumerated() where region.count >= count {
-      if region.count == count {
-        freeRegions.remove(at: i)
-      } else {
-        freeRegions[i] = UnsafeMutableBufferPointer(
-          start: region.baseAddress! + count, count: region.count - count)
+    while slabIndex < slabs.count {
+      let slab = slabs[slabIndex]
+      if cursor + count <= slab.count {
+        let start = slab.baseAddress! + cursor
+        cursor += count
+        return UnsafeMutableBufferPointer(start: start, count: count)
       }
-
-      let newBuffer = UnsafeMutableBufferPointer(start: region.baseAddress!, count: count)
-      // zero on handout — computeCoverage relies on this since it does `buffer[x] += ...`
-      newBuffer.update(repeating: 0.0)
-      return newBuffer
+      slabIndex += 1
+      cursor = 0
     }
 
-    // nothing fits: chain another slab and retry
     grow(minimumCount: count)
-    return allocate(width)
+    let slab = slabs[slabIndex]
+    cursor = count
+    return UnsafeMutableBufferPointer(start: slab.baseAddress!, count: count)
   }
 
-  func free(_ region: UnsafeBufferPointer<Float>) {
-    guard region.count > 0, let base = region.baseAddress else { return }
-    var start = UnsafeMutablePointer(mutating: base)
-    var count = region.count
-
-    let i = freeRegions.firstIndex { $0.baseAddress! > start } ?? freeRegions.count
-    var insertAt = i
-    // coalesce with the predecessor and successor when adjacent
-    if i > 0, freeRegions[i - 1].baseAddress! + freeRegions[i - 1].count == start {
-      start = freeRegions[i - 1].baseAddress!
-      count += freeRegions[i - 1].count
-      freeRegions.remove(at: i - 1)
-      insertAt = i - 1
-    }
-    if insertAt < freeRegions.count, start + count == freeRegions[insertAt].baseAddress! {
-      count += freeRegions[insertAt].count
-      freeRegions.remove(at: insertAt)
-    }
-    freeRegions.insert(UnsafeMutableBufferPointer(start: start, count: count), at: insertAt)
-  }
   func reset() {
-    freeRegions = slabs.sorted { $0.baseAddress! < $1.baseAddress! }
+    slabIndex = 0
+    cursor = 0
   }
 }
 
-func generateStrips(
-  tiles: borrowing Span<Tile>,
-  rowBackgrounds: [Int],
+private func generateStrips(
+  tiles: borrowing [Tile],
+  rowBackgrounds: borrowing [Int],
   arena: CoverageArena,
-  scratchBuffer: UnsafeMutableBufferPointer<Float>
-) -> [Strip] {
-  var strips: [Strip] = []
+  into strips: inout [Strip]
+) {
+  let tiles = tiles.span
   var winding = 0
   // sentinel, so the first tile's row picks up its background even when it is row 0
   var lastY = -1
@@ -327,35 +327,17 @@ func generateStrips(
       into: coverage,
       background: w
     )
-    
-    // zeroing only needed
-    // if stripWidth == 1 {
-    //   print("> break tile at \(i)  \(tiles[i])")
-    // }
-    // scratchBuffer.extracting(0..<stripWidth * TILE_SIZE * TILE_SIZE)
-    //   .update(repeating: 0.0)
-    // allocate buffer, known size
-    // computeCoverage(
-    //   tiles: range,
-    //   tileSize: TILE_SIZE,
-    //   buffer: coverage,
-    //   scratchBuffer: scratchBuffer,
-    //   background: w,
-    //   stripWidth: stripWidth
-    // )
-    // coverageBuffer.print(index: coverage.index)
 
     // TODO: fill rule
     strips.append(
       Strip(x: x, y: y, coverageBuffer: UnsafeBufferPointer(coverage), shouldFillLeft: w != 0))
     i += 1
   }
-  return strips
 }
 
 // NON simd, work for any tile size
 // of continous tiles
-func computeCoverage(
+private func computeCoverage(
   tiles: borrowing Span<Tile>,
   // inclusive
   tileSize: Int,
