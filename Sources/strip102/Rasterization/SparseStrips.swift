@@ -65,7 +65,8 @@ class SparseStripRenderer {
 
     // wide tile is in row major for conveniece
     let wideTileCommands = generateWideTileCommands(
-      width: width, height: height, strips: entries.span, ops: ops, tileSize: TILE_SIZE, threads: coreCount)
+      width: width, height: height, strips: entries.span, ops: ops, tileSize: TILE_SIZE,
+      threads: coreCount)
 
     let tileCount = wideTileCommands.tileCount
     let allCommands = wideTileCommands.commands.span
@@ -184,7 +185,6 @@ func generateTiles(lines: consuming [Line], width: Int, height: Int) -> TileSet 
 
   return TileSet(tiles: tiles, rowBackgrounds: rowBackgrounds)
 }
-
 
 /// Long-lived coverage storage behaving like a real allocator: regions are carved from
 /// slabs via a first-fit free list and handed back with `free`. When nothing fits, a new
@@ -345,6 +345,37 @@ func generateStrips(
   return strips
 }
 
+extension Line {
+  /// `crop(y:)` but requires `lower <= upper`, invDy is hoisted
+  @inline(__always)
+  fileprivate func fastCropY(from lower: Float, to upper: Float, invDy: Float) -> Line {
+    guard invDy.isFinite else { return self }
+
+    let t1 = ((lower - start.y) * invDy).clamped(from: 0.0, to: 1.0)
+    let t2 = ((upper - start.y) * invDy).clamped(from: 0.0, to: 1.0)
+
+    return if invDy < 0 {
+      Line(sample(t2), sample(t1))
+    } else {
+      Line(sample(t1), sample(t2))
+    }
+  }
+
+  @inline(__always)
+  fileprivate func fastCropX(from lower: Float, to upper: Float, invDx: Float) -> Line {
+    guard invDx.isFinite else { return self }
+
+    let t1 = ((lower - start.x) * invDx).clamped(from: 0.0, to: 1.0)
+    let t2 = ((upper - start.x) * invDx).clamped(from: 0.0, to: 1.0)
+
+    return if invDx < 0 {
+      Line(sample(t2), sample(t1))
+    } else {
+      Line(sample(t1), sample(t2))
+    }
+  }
+}
+
 func computeCoverage(
   tiles: borrowing Span<Tile>,
   // inclusive
@@ -359,16 +390,22 @@ func computeCoverage(
 
   for i in tiles.indices {
     let line = tiles[unchecked: i].line
+    let invDy = 1 / (line.end.y - line.start.y)
+    let tileStartX = Float(tiles[unchecked: i].x) * Float(TILE_SIZE)
 
     for ly in 0..<TILE_SIZE {
-      let yBinnedLine = line.crop(y: stripStartY + Float(ly)...stripStartY + Float(ly + 1))
+      let y0 = stripStartY + Float(ly)
+      let yBinnedLine = line.fastCropY(from: y0, to: y0 + 1, invDy: invDy)
+      if yBinnedLine.start.y == yBinnedLine.end.y { continue }
+      let invDx = 1 / (yBinnedLine.end.x - yBinnedLine.start.x)
       // print(yBinnedLine, ly + Int(stripStartY) * TILE_SIZE)
 
       for lx in 0..<TILE_SIZE {
-        let tileStartX = Float(tiles[unchecked: i].x) * Float(TILE_SIZE)
-        let line = yBinnedLine.crop(x: tileStartX + Float(lx)...tileStartX + Float(lx + 1))
-        // if its out of this pixel, continue
-        if line.minX != lx + Int(tiles[unchecked: i].x) * TILE_SIZE { continue }
+        let x0 = tileStartX + Float(lx)
+        let line = yBinnedLine.fastCropX(from: x0, to: x0 + 1, invDx: invDx)
+        // if its out of this pixel, continue (avoids floorf from line.minX)
+        let minX = min(line.start.x, line.end.x)
+        if minX < x0 || minX >= x0 + 1 { continue }
         if line.isPoint { continue }
         // print("> [\(Int(tileStartX) + lx), \(Int(stripStartY) + ly)] \(line)")
 
@@ -385,9 +422,6 @@ func computeCoverage(
         // trapezoid, see https://www.youtube.com/watch?v=B9bztU1sTFA
         // fill
         buffer[offset] += dy * (1 - xMid)
-
-        // print(" > coverage:\(scratchBuffer[offset]) fill:\(buffer[offset])")
-
       }
     }
   }
@@ -401,15 +435,5 @@ func computeCoverage(
     let f = fill[Int(x)] + acc
     fill[Int(x)] = f
     acc += coverage[Int(x)]
-
-    // if buffer.count / (tileSize * tileSize) == 5 {
-    //   fill[Int(x)] = .one / 4
-    // }
   }
-
-  // fill[0] = .one / 12 * Float(buffer.count / (tileSize * tileSize))
-  // if buffer.count / (tileSize * tileSize) == 5 {
-  //   fill[0] = .one / 3
-  //   // for
-  // }
 }
