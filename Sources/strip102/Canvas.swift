@@ -106,8 +106,11 @@ public struct Canvas: ~Copyable {
 
   /// Records a fill of `path` with `color`. Pass `transform` to override the canvas' current
   /// matrix for this op alone; otherwise the current matrix is used.
-  public mutating func draw(_ path: Path, color: Color, transform: Affine? = nil) {
-    ops.append(DrawOp(path: path, color: color, transform: transform ?? self.transform))
+  public mutating func draw(
+    _ path: Path, color: Color, transform: Affine? = nil, fillRule: FillRule = .nonZero
+  ) {
+    ops.append(
+      DrawOp(path: path, color: color, transform: transform ?? self.transform, fillRule: fillRule))
   }
 
   /// Throws away every recorded op without rasterizing any of them.
@@ -132,8 +135,8 @@ public struct Canvas: ~Copyable {
     case .scanline:
       for op in ops {
         fillScanline(
-          path: op.path, color: op.color, transform: op.transform, pixels: &span,
-          width: width, height: height)
+          path: op.path, color: op.color, transform: op.transform, fillRule: op.fillRule,
+          pixels: &span, width: width, height: height)
       }
     case .sparseStrip:
       sparseStripRenderer.push(ops: ops.span, pixels: &span, width: width, height: height)

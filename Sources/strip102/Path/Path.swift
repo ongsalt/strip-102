@@ -2,29 +2,23 @@ import Foundation
 
 // MARK: - Path
 
-/// Unlike the usual command list, a `Path` stores its segments already resolved: every segment
-/// carries its own start point, so a subpath boundary is just a discontinuity between
-/// `segments[i - 1].end` and `segments[i].start` (what a `moveTo` used to produce).
-
 public struct Path: Sendable, Equatable {
   public var segments: [PathSegment]
-  public var fillRule: FillRule
 
   /// where the next segment starts; the pen position a command list would track
   private var currentPoint: Point
   /// where the current subpath began, i.e. what `close()` draws back to
   private var subPathStart: Point
 
-  public init(segments: [PathSegment] = [], fillRule: FillRule = .nonZero) {
+  public init(segments: [PathSegment] = []) {
     self.segments = segments
-    self.fillRule = fillRule
     self.currentPoint = segments.last?.end ?? .zero
     self.subPathStart = segments.first?.start ?? .zero
   }
 
   /// value equality of the rendered content; builder state (pen position) does not participate
   public static func == (lhs: Path, rhs: Path) -> Bool {
-    lhs.fillRule == rhs.fillRule && lhs.segments == rhs.segments
+    lhs.segments == rhs.segments
   }
 
   private mutating func append(_ segment: PathSegment) {

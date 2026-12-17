@@ -92,6 +92,7 @@ public func fillScanline(
   path: borrowing Path,
   color: borrowing Color,
   transform: Affine = .identity,
+  fillRule: FillRule = .nonZero,
   pixels: inout MutableSpan<Pixel>,
   width: Int,
   height: Int
@@ -101,8 +102,6 @@ public func fillScanline(
 
   let lines = path.breakIntoLines(transform: transform)
   guard !lines.isEmpty else { return }
-
-  let fillRule = path.fillRule
 
   var linesByStartY: [Int: [Int]] = [:]
   var linesByEndY: [Int: [Int]] = [:]

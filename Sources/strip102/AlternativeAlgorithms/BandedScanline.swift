@@ -143,7 +143,7 @@ final class BandedScanlineRenderer: @unchecked Sendable {
     let jobs = (0..<ops.count).map { i in
       BandJob(
         source: ops[unchecked: i].color.pixel,
-        fillRule: ops[unchecked: i].path.fillRule,
+        fillRule: ops[unchecked: i].fillRule,
         lines: banded[i])
     }
 
