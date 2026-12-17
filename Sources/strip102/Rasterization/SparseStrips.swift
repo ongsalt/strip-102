@@ -345,37 +345,6 @@ func generateStrips(
   return strips
 }
 
-extension Line {
-  /// `crop(y:)` but requires `lower <= upper`, invDy is hoisted
-  @inline(__always)
-  fileprivate func fastCropY(from lower: Float, to upper: Float, invDy: Float) -> Line {
-    guard invDy.isFinite else { return self }
-
-    let t1 = ((lower - start.y) * invDy).clamped(from: 0.0, to: 1.0)
-    let t2 = ((upper - start.y) * invDy).clamped(from: 0.0, to: 1.0)
-
-    return if invDy < 0 {
-      Line(sample(t2), sample(t1))
-    } else {
-      Line(sample(t1), sample(t2))
-    }
-  }
-
-  @inline(__always)
-  fileprivate func fastCropX(from lower: Float, to upper: Float, invDx: Float) -> Line {
-    guard invDx.isFinite else { return self }
-
-    let t1 = ((lower - start.x) * invDx).clamped(from: 0.0, to: 1.0)
-    let t2 = ((upper - start.x) * invDx).clamped(from: 0.0, to: 1.0)
-
-    return if invDx < 0 {
-      Line(sample(t2), sample(t1))
-    } else {
-      Line(sample(t1), sample(t2))
-    }
-  }
-}
-
 func computeCoverage(
   tiles: borrowing Span<Tile>,
   // inclusive
@@ -391,21 +360,20 @@ func computeCoverage(
   for i in tiles.indices {
     let line = tiles[unchecked: i].line
     let invDy = 1 / (line.end.y - line.start.y)
+    guard invDy.isFinite else { continue }
     let tileStartX = Float(tiles[unchecked: i].x) * Float(TILE_SIZE)
 
     for ly in 0..<TILE_SIZE {
       let y0 = stripStartY + Float(ly)
-      let yBinnedLine = line.fastCropY(from: y0, to: y0 + 1, invDy: invDy)
-      if yBinnedLine.start.y == yBinnedLine.end.y { continue }
+      guard let yBinnedLine = line.clipY(from: y0, to: y0 + 1, invDy: invDy) else { continue }
       let invDx = 1 / (yBinnedLine.end.x - yBinnedLine.start.x)
       // print(yBinnedLine, ly + Int(stripStartY) * TILE_SIZE)
 
       for lx in 0..<TILE_SIZE {
         let x0 = tileStartX + Float(lx)
-        let line = yBinnedLine.fastCropX(from: x0, to: x0 + 1, invDx: invDx)
-        // if its out of this pixel, continue (avoids floorf from line.minX)
-        let minX = min(line.start.x, line.end.x)
-        if minX < x0 || minX >= x0 + 1 { continue }
+        guard let line = yBinnedLine.clipX(from: x0, to: x0 + 1, invDx: invDx) else { continue }
+        // exclude the right boundary so vertical lines on a pixel edge aren't counted twice
+        if min(line.start.x, line.end.x) >= x0 + 1 { continue }
         if line.isPoint { continue }
         // print("> [\(Int(tileStartX) + lx), \(Int(stripStartY) + ly)] \(line)")
 

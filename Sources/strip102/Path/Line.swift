@@ -50,17 +50,22 @@ public struct Line: Sendable, Equatable {
   /// portion of the line inside the strip `startY...endY`, or `nil` if disjoint.
   /// keeps the original start-to-end direction, so winding is preserved.
   /// `startY` must be less than `endY`
+  @inline(__always)
   public func clipY(from startY: Float, to endY: Float) -> Line? {
-    let (a, b) = (start, end)
+    clipY(from: startY, to: endY, invDy: 1 / (end.y - start.y))
+  }
 
-    let dy = b.y - a.y
-    if dy == 0 {
+  /// Same as `clipY(from:to:)`, taking a precomputed `invDy = 1 / (end.y - start.y)` so callers
+  /// can hoist the division out of row/band loops. `startY` must be less than `endY`.
+  @inline(__always)
+  public func clipY(from startY: Float, to endY: Float, invDy: Float) -> Line? {
+    guard invDy.isFinite else {
       // horizontal: wholly inside or wholly outside
-      return (startY...endY).contains(a.y) ? self : nil
+      return start.y >= startY && start.y <= endY ? self : nil
     }
 
-    let ta = ((startY - a.y) / dy).clamped(from: 0, to: 1)
-    let tb = ((endY - a.y) / dy).clamped(from: 0, to: 1)
+    let ta = ((startY - start.y) * invDy).clamped(from: 0, to: 1)
+    let tb = ((endY - start.y) * invDy).clamped(from: 0, to: 1)
     let (enter, exit) = ta <= tb ? (ta, tb) : (tb, ta)
 
     if exit <= enter {
@@ -72,17 +77,22 @@ public struct Line: Sendable, Equatable {
   }
 
   /// `startX` must be less than `endX`
+  @inline(__always)
   public func clipX(from startX: Float, to endX: Float) -> Line? {
-    let (a, b) = (start, end)
+    clipX(from: startX, to: endX, invDx: 1 / (end.x - start.x))
+  }
 
-    let dx = b.x - a.x
-    if dx == 0 {
+  /// Same as `clipX(from:to:)`, taking a precomputed `invDx = 1 / (end.x - start.x)` so callers
+  /// can hoist the division out of column loops. `startX` must be less than `endX`.
+  @inline(__always)
+  public func clipX(from startX: Float, to endX: Float, invDx: Float) -> Line? {
+    guard invDx.isFinite else {
       // vertical: wholly inside or wholly outside
-      return (startX...endX).contains(a.x) ? self : nil
+      return start.x >= startX && start.x <= endX ? self : nil
     }
 
-    let ta = ((startX - a.x) / dx).clamped(from: 0, to: 1)
-    let tb = ((endX - a.x) / dx).clamped(from: 0, to: 1)
+    let ta = ((startX - start.x) * invDx).clamped(from: 0, to: 1)
+    let tb = ((endX - start.x) * invDx).clamped(from: 0, to: 1)
     let (enter, exit) = ta <= tb ? (ta, tb) : (tb, ta)
 
     if exit <= enter {

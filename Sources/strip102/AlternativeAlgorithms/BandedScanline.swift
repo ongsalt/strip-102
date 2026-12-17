@@ -29,7 +29,8 @@ private struct BandJob {
 /// floor division, so a line above the canvas bins into a negative band instead of band 0
 @inline(__always)
 private func bandIndex(_ y: Int) -> Int {
-  Int((Float(y) / Float(BAND_HEIGHT)).rounded(.down))
+  // BAND_HEIGHT == 16; arithmetic shift matches floor division for signed Int without floorf
+  y >> 4
 }
 
 /// Cuts `lines` into bands, dropping whatever falls outside the canvas vertically.
@@ -47,10 +48,11 @@ func bandLines(_ lines: consuming [Line], height: Int) -> BandedLines {
     let last = min(bandIndex(y1), bandCount - 1)
     guard first <= last else { continue }
 
+    let invDy = 1 / (line.end.y - line.start.y)
     for band in first...last {
       guard
         let piece = line.clipY(
-          from: Float(band * BAND_HEIGHT), to: Float((band + 1) * BAND_HEIGHT))
+          from: Float(band * BAND_HEIGHT), to: Float((band + 1) * BAND_HEIGHT), invDy: invDy)
       else { continue }
 
       counts[band] += 1
@@ -230,17 +232,21 @@ private func accumulate(
     let yEnd = min(y1, bandTop + rowCount - 1)
     guard yStart <= yEnd else { continue }
 
+    let invDy = 1 / (line.end.y - line.start.y)
+    guard invDy.isFinite else { continue }
+
     for y in yStart...yEnd {
-      guard let row = line.clipY(from: Float(y), to: Float(y + 1)) else { continue }
+      guard let row = line.clipY(from: Float(y), to: Float(y + 1), invDy: invDy) else { continue }
 
       let (x0, x1) = row.xBounds
       let lane = y - bandTop
+      let invDx = 1 / (row.end.x - row.start.x)
 
       // a crossing left of the viewport still decides the winding this row starts with, so
       // its dy goes into the row's background instead of into a column
       if x0 < 0 {
         let leftmost = min(row.start.x, row.end.x)
-        if let left = row.clipX(from: leftmost - 1, to: 0) {
+        if let left = row.clipX(from: leftmost - 1, to: 0, invDx: invDx) {
           background[lane] += left.end.y - left.start.y
         }
       }
@@ -258,7 +264,7 @@ private func accumulate(
       dirtyEnd = max(dirtyEnd, xEnd)
 
       for x in xStart...xEnd {
-        guard let cell = row.clipX(from: Float(x), to: Float(x + 1)) else { continue }
+        guard let cell = row.clipX(from: Float(x), to: Float(x + 1), invDx: invDx) else { continue }
 
         let dy = cell.end.y - cell.start.y
         let xMid = (cell.start.x + cell.end.x) / 2 - Float(x)
