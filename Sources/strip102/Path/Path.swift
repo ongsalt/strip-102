@@ -2,81 +2,62 @@ import Foundation
 
 // MARK: - Path
 
+public enum PathOperation: Sendable, Equatable {
+  case move(to: Point)
+  case line(to: Point)
+  case quad(to: Point, control: Point)
+  case cubic(to: Point, control1: Point, control2: Point)
+  case arc(Arc)
+  case close
+}
+
 public struct Path: Sendable, Equatable {
-  public var segments: [PathSegment]
+  var operations: [PathOperation]
+}
 
-  /// where the next segment starts; the pen position a command list would track
-  private var currentPoint: Point
-  /// where the current subpath began, i.e. what `close()` draws back to
-  private var subPathStart: Point
-
-  public init(segments: [PathSegment] = []) {
-    self.segments = segments
-    self.currentPoint = segments.last?.end ?? .zero
-    self.subPathStart = segments.first?.start ?? .zero
-  }
-
-  /// value equality of the rendered content; builder state (pen position) does not participate
-  public static func == (lhs: Path, rhs: Path) -> Bool {
-    lhs.segments == rhs.segments
-  }
-
-  private mutating func append(_ segment: PathSegment) {
-    segments.append(segment)
+extension Path {
+  public init() {
+    self.init(operations: [])
   }
 
   public mutating func move(to point: Point) {
-    currentPoint = point
-    subPathStart = point
+    operations.append(.move(to: point))
   }
 
   public mutating func line(to point: Point) {
-    append(.line(Line(currentPoint, point)))
-    currentPoint = point
+    operations.append(.line(to: point))
   }
 
   public mutating func quad(to point: Point, control: Point) {
-    append(.quadratic(QuadraticBezierCurve(start: currentPoint, control: control, end: point)))
-    currentPoint = point
+    operations.append(.quad(to: point, control: control))
   }
 
   public mutating func cubic(to point: Point, control1: Point, control2: Point) {
-    append(
-      .cubic(
-        CubicBezierCurve(
-          start: currentPoint, control1: control1, control2: control2, end: point)))
-    currentPoint = point
+    operations.append(.cubic(to: point, control1: control1, control2: control2))
   }
 
-  /// canvas-style: when the pen is not already at the arc's start, a line connects them first
+  /// when the pen is not already at the arc's start, a line connects them first
   public mutating func arc(center: Point, radius: Float, startAngle: Angle, endAngle: Angle) {
-    arc(Arc(center: center, radius: radius, startAngle: startAngle, endAngle: endAngle))
+    operations.append(
+      .arc(Arc(center: center, radius: radius, startAngle: startAngle, endAngle: endAngle)))
   }
 
-  /// canvas-style: when the pen is not already at the arc's start, a line connects them first
+  /// when the pen is not already at the arc's start, a line connects them first
   public mutating func arc(_ arc: Arc) {
-    if segments.isEmpty {
-      move(to: arc.start)
-    } else if currentPoint != arc.start {
-      append(.line(Line(currentPoint, arc.start)))
-    }
-    append(.arc(arc))
-    currentPoint = arc.end
+    operations.append(.arc(arc))
   }
 
   public mutating func close() {
-    if currentPoint != subPathStart {
-      append(.line(Line(currentPoint, subPathStart)))
-    }
-    currentPoint = subPathStart
+    operations.append(.close)
   }
 
   public func subPaths(transform: Affine = .identity) -> SubPathSequence {
-    SubPathSequence(segments: segments, transform: transform)
+    SubPathSequence(operations: operations, transform: transform)
   }
 
   public func breakIntoLines(
-    transform: Affine = .identity, tolerance: Float = defaultFlattenTolerance
+    transform: Affine = .identity,
+    tolerance: Float = defaultFlattenTolerance
   ) -> [Line] {
     var out: [Line] = []
     out.reserveCapacity(256)
@@ -135,44 +116,109 @@ public struct SubPath: Sendable, Equatable {
   }
 }
 
-/// Walks the segment list and cuts it into subpaths, transforming each segment on the way out.
-/// A subpath ends when the next segment does not start where this one ended, or when the pen
-/// comes back to the subpath's start point. Subpaths left open are closed with a line, since a
-/// fill only makes sense on a closed contour.
+/// Walks the operation list and cuts it into resolved subpaths, transforming each segment on the
+/// way out. A subpath ends on `.close`, before a `.move` once segments have been emitted, or when
+/// the pen comes back to the subpath's start point. Subpaths left open are closed with a line,
+/// since a fill only makes sense on a closed contour.
 public struct SubPathSequence: Sequence, IteratorProtocol {
-  private let segments: [PathSegment]
+  private let operations: [PathOperation]
   private let transform: Affine
   private var index: Int = 0
+  private var currentPoint: Point = .zero
+  private var subPathStart: Point = .zero
+  private var hasSubPath: Bool = false
 
-  init(segments: [PathSegment], transform: Affine) {
-    self.segments = segments
+  init(operations: [PathOperation], transform: Affine) {
+    self.operations = operations
     self.transform = transform
   }
 
   public mutating func next() -> SubPath? {
-    guard index < segments.count else { return nil }
-
-    let startPoint = segments[index].start
-    var currentPoint = startPoint
     var out: [PathSegment] = []
 
-    while index < segments.count {
-      let segment = segments[index]
-      // a gap means the old command list would have had a `moveTo` here
-      if !out.isEmpty && segment.start != currentPoint { break }
+    while index < operations.count {
+      switch operations[index] {
+      case .move(let point):
+        if !out.isEmpty {
+          if currentPoint != subPathStart {
+            out.append(.line(Line(transform.apply(currentPoint), transform.apply(subPathStart))))
+          }
+          return SubPath(segments: out)
+        }
+        currentPoint = point
+        subPathStart = point
+        hasSubPath = true
+        index += 1
+        continue
 
-      out.append(segment.transformed(by: transform))
-      currentPoint = segment.end
-      index += 1
+      case .line(let point):
+        if !hasSubPath {
+          subPathStart = currentPoint
+          hasSubPath = true
+        }
+        out.append(PathSegment.line(Line(currentPoint, point)).transformed(by: transform))
+        currentPoint = point
+        index += 1
 
-      if currentPoint == startPoint { break }
+      case .quad(let point, let control):
+        if !hasSubPath {
+          subPathStart = currentPoint
+          hasSubPath = true
+        }
+        out.append(
+          PathSegment.quadratic(
+            QuadraticBezierCurve(start: currentPoint, control: control, end: point)
+          ).transformed(by: transform))
+        currentPoint = point
+        index += 1
+
+      case .cubic(let point, let control1, let control2):
+        if !hasSubPath {
+          subPathStart = currentPoint
+          hasSubPath = true
+        }
+        out.append(
+          PathSegment.cubic(
+            CubicBezierCurve(
+              start: currentPoint, control1: control1, control2: control2, end: point)
+          ).transformed(by: transform))
+        currentPoint = point
+        index += 1
+
+      case .arc(let arc):
+        if !hasSubPath {
+          subPathStart = arc.start
+          currentPoint = arc.start
+          hasSubPath = true
+        } else if currentPoint != arc.start {
+          out.append(PathSegment.line(Line(currentPoint, arc.start)).transformed(by: transform))
+        }
+        out.append(PathSegment.arc(arc).transformed(by: transform))
+        currentPoint = arc.end
+        index += 1
+
+      case .close:
+        index += 1
+        if !out.isEmpty {
+          if currentPoint != subPathStart {
+            out.append(.line(Line(transform.apply(currentPoint), transform.apply(subPathStart))))
+          }
+          currentPoint = subPathStart
+          return SubPath(segments: out)
+        }
+        currentPoint = subPathStart
+        continue
+      }
+
+      if currentPoint == subPathStart {
+        return SubPath(segments: out)
+      }
     }
 
-    if currentPoint != startPoint {
-      out.append(
-        .line(Line(transform.apply(currentPoint), transform.apply(startPoint))))
+    guard !out.isEmpty else { return nil }
+    if currentPoint != subPathStart {
+      out.append(.line(Line(transform.apply(currentPoint), transform.apply(subPathStart))))
     }
-
     return SubPath(segments: out)
   }
 }

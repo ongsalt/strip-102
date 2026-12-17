@@ -70,26 +70,27 @@ private func svgDrawList(
 
     var path = shape?.pointee.paths
     while path != nil {
-      // built as a plain array first: appending through Path.segments would re-run the
-      // copy-on-write accessor (and copy the array) on every single segment
-      var segments: [PathSegment] = []
+      let npts = Int(path!.pointee.npts)
+      var built = Path()
+      if npts > 1, let pts = path!.pointee.pts {
+        built.operations.reserveCapacity((npts - 1) / 3 + 1)
+        built.move(to: Point(pts[0], pts[1]))
 
-      // oh my fucking god
-      for i in stride(from: 0, to: path!.pointee.npts - 1, by: 3) {
-        let p = (path!.pointee.pts + Int(i) * 2)
+        // oh my fucking god
+        for i in stride(from: 0, to: npts - 1, by: 3) {
+          let p = pts + i * 2
 
-        // drawCubicBez(p[0],p[1], p[2],p[3], p[4],p[5], p[6],p[7]);
-        let curve = CubicBezierCurve(
-          start: Point(p[0], p[1]),
-          control1: Point(p[2], p[3]),
-          control2: Point(p[4], p[5]),
-          end: Point(p[6], p[7])
-        )
-        segments.append(.cubic(curve))
-        // why tf is it cubic bez
+          // drawCubicBez(p[0],p[1], p[2],p[3], p[4],p[5], p[6],p[7]);
+          built.cubic(
+            to: Point(p[6], p[7]),
+            control1: Point(p[2], p[3]),
+            control2: Point(p[4], p[5])
+          )
+          // why tf is it cubic bez
+        }
       }
 
-      list.append((Path(segments: segments), color))
+      list.append((built, color))
       path = path!.pointee.next
     }
 
