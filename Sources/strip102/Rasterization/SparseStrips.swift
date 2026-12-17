@@ -322,8 +322,8 @@ func generateStrips(
     let stripWidth = Int(tiles[unchecked: i].x - tiles[unchecked: start].x + 1)
     let coverage = arena.allocate(stripWidth)
 
-    computeCoverage4_2(
-      ofContinousTiles: tiles.extracting(start...i),
+    computeCoverage4(
+      ofContinousTiles: range,
       into: coverage,
       background: w
     )
@@ -353,6 +353,7 @@ func generateStrips(
   return strips
 }
 
+// NON simd, work for any tile size
 // of continous tiles
 func computeCoverage(
   tiles: borrowing Span<Tile>,
@@ -419,12 +420,11 @@ func computeCoverage(
   }
 }
 
-@inline(__always)
 private func clamp(_ v: SIMD4<Float>, _ lo: SIMD4<Float>, _ hi: SIMD4<Float>) -> SIMD4<Float> {
   v.replacing(with: lo, where: v .< lo).replacing(with: hi, where: v .> hi)
 }
 
-// work only for tile size 4x4
+// simd, work only for tile size 4x4
 private func computeCoverage4(
   ofContinousTiles tiles: borrowing Span<Tile>,
   into output: UnsafeMutableBufferPointer<Float>,
@@ -518,79 +518,3 @@ private func computeCoverage4(
   }
 }
 
-private func computeCoverage4_2(
-  ofContinousTiles tiles: borrowing Span<Tile>,
-  into output: UnsafeMutableBufferPointer<Float>,
-  background: Int
-) {
-  guard !tiles.isEmpty else { return }
-
-  let out = UnsafeMutablePointer<SIMD4<Float>>(OpaquePointer(output.baseAddress))!
-  let stripStartX = tiles[unchecked: 0].x
-  let stripStartY = Float(tiles[unchecked: 0].y) * Float(TILE_SIZE)
-
-  let eachRows = SIMD4<Float>(stripStartY, stripStartY + 1, stripStartY + 2, stripStartY + 3)
-  let eachRowsEnd = eachRows + 1
-  var acc = SIMD4<Float>(repeating: Float(background))
-
-  var i = 0
-  while i < tiles.count {
-    let tileX = tiles[unchecked: i].x
-    let tileStartX = Float(tileX) * Float(TILE_SIZE)
-    let colBase = Int(tileX - stripStartX) * 4
-
-    var tileFill: [4 of SIMD4<Float>] = .init(repeating: .zero)
-    var tileCov: [4 of SIMD4<Float>] = .init(repeating: .zero)
-
-    while i < tiles.count && tiles[unchecked: i].x == tileX {
-      let line = tiles[unchecked: i].line
-      i += 1
-
-      let dy = line.end.y - line.start.y
-      let invDy = 1 / dy
-      guard invDy.isFinite else { continue }
-
-      // Clip vertically against all 4 rows [y, y + 1] at once
-      let eachSy = SIMD4(repeating: line.start.y)
-      let eachEy = SIMD4(repeating: line.end.y)
-      let eachY0 = clamp(eachSy, eachRows, eachRowsEnd)
-      let eachY1 = clamp(eachEy, eachRows, eachRowsEnd)
-      let eachDy = eachY1 - eachY0
-
-      let dx = line.end.x - line.start.x
-      let slope = dy / dx  // dy / dx
-      if !slope.isFinite {
-        let relX = line.start.x - tileStartX
-        if relX >= 0 && relX < 4 {
-          let lx = Int(relX)
-          let xMid = relX - Float(lx)
-          tileCov[lx] += eachDy
-          tileFill[lx] += eachDy * (1 - xMid)
-        }
-        continue
-      }
-
-      let invSlope = dx * invDy  // dx / dy
-      let eachX0 = line.start.x + (eachY0 - eachSy) * invSlope
-      let eachX1 = line.start.x + (eachY1 - eachSy) * invSlope
-
-      for lx in 0..<4 {
-        let cx = tileStartX + Float(lx)
-        let eachLocalX0 = clamp(eachX0 - cx, .zero, .one)
-        let eachLocalX1 = clamp(eachX1 - cx, .zero, .one)
-
-        // Missed rows have eachX0 == eachX1 -> colDy == 0 automatically
-        let colDy = (eachLocalX1 - eachLocalX0) * slope
-        let xMid = (eachLocalX0 + eachLocalX1) * 0.5
-        tileCov[lx] += colDy
-        tileFill[lx] += colDy * (1 - xMid)
-      }
-    }
-
-    // Resolve this tile straight into `out` and carry `acc` to the next tile
-    for lx in 0..<4 {
-      out[colBase + lx] = tileFill[lx] + acc
-      acc += tileCov[lx]
-    }
-  }
-}
