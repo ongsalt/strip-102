@@ -27,12 +27,12 @@ public struct Canvas: ~Copyable {
   /// Which rasterizer `flush` runs. Set once here instead of at every call site.
   public var fillAlgorithm: FillAlgorithm
 
-  /// Lives as long as the canvas so the strip cache carries over between flushes;
-  /// lazy so a scanline-only canvas never pays for the coverage arenas.
+  /// Kept alive across flushes to reuse its coverage arenas and scratch buffers;
+  /// lazy so a scanline-only canvas never pays for them.
   private lazy var sparseStripRenderer = SparseStripRenderer(threads: threadCount)
 
-  /// same deal: kept alive across flushes for its band cache, lazy so the other modes
-  /// never pay for its scratch buffers
+  /// Kept alive across flushes to reuse its scratch buffers; lazy so the other modes
+  /// never pay for them.
   private lazy var bandedScanlineRenderer = BandedScanlineRenderer(threads: threadCount)
 
   /// The current transformation matrix, applied to every path recorded from now on.

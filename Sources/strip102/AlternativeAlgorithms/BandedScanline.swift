@@ -82,9 +82,7 @@ func bandLines(_ lines: consuming [Line], height: Int) -> BandedLines {
 
 /// Scanline coverage, but with the screen cut into 16-row bands.
 ///
-/// Three things it buys over `fillScanline`:
-/// - the flattening and the per-band binning are cached per (path, transform), so a frame that
-///   redraws the same shapes only pays for accumulation and blending
+/// Two things it buys over `fillScanline`:
 /// - bands own disjoint rows, so they render in parallel with no coordination
 /// - a band's accumulator is column-major `SIMD16<Float>`, one lane per row, so the winding
 ///   prefix sum advances 16 rows at a time
@@ -97,16 +95,6 @@ final class BandedScanlineRenderer: @unchecked Sendable {
   init(threads: Int) {
     coreCount = threads
   }
-
-  private struct CacheKey: Hashable {
-    let pathId: Path.ID
-    let transform: Affine
-    /// band layout depends on the canvas height, so a resize must not reuse the old bins
-    let height: Int
-  }
-
-  /// render-thread only; workers never touch it
-  private var cache: [CacheKey: BandedLines] = [:]
 
   /// per worker, `fill` then `coverage`, `scratchWidth` columns each. Reused across bands and
   /// frames; every band hands it back zeroed, so it is only cleared over columns actually touched
@@ -144,50 +132,10 @@ final class BandedScanlineRenderer: @unchecked Sendable {
 
     let bandCount = (height + BAND_HEIGHT - 1) / BAND_HEIGHT
 
-    // serial prepass: purge dirty paths, resolve hits, collect misses. All cache mutation
-    // happens here on the render thread
-    // Collect every dirty id first and purge in one sweep. Filtering per dirty path instead
-    // rebuilds the whole dictionary once per path — O(paths x cache), which is invisible while
-    // geometry is static and quadratic the moment it animates.
-    var dirtyIds: Set<Path.ID> = []
-    for i in 0..<ops.count {
-      let path = ops[unchecked: i].path
-      if path.dirty {
-        // the old shape under this id is gone; this also drops entries a freed path left
-        // behind when its storage address gets reused
-        dirtyIds.insert(path.id)
-        path.dirty = false
-      }
-    }
-    if !dirtyIds.isEmpty {
-      cache = cache.filter { !dirtyIds.contains($0.key.pathId) }
-    }
-
-    // resolving hits only after every purge, so a path drawn twice cannot pick up a stale
-    // entry on its first op and a rebuilt one on its second
-    var banded: [BandedLines?] = []
-    banded.reserveCapacity(ops.count)
-    var misses: [Int] = []
-    for i in 0..<ops.count {
-      let key = CacheKey(
-        pathId: ops[unchecked: i].path.id, transform: ops[unchecked: i].transform,
-        height: height)
-      let hit = cache[key]
-      if hit == nil { misses.append(i) }
-      banded.append(hit)
-    }
-
-    // flatten and bin the misses in parallel
-    let built = misses.parallelMap(threads: coreCount) { i, _ in
+    // flatten and bin every op in parallel
+    let banded = (0..<ops.count).parallelMap(threads: coreCount) { i, _ in
       let lines = ops[unchecked: i].path.breakIntoLines(transform: ops[unchecked: i].transform)
       return bandLines(lines, height: height)
-    }
-
-    for (task, i) in misses.enumerated() {
-      let path = ops[unchecked: i].path
-      cache[CacheKey(pathId: path.id, transform: ops[unchecked: i].transform, height: height)] =
-        built[task]
-      banded[i] = built[task]
     }
 
     // flatten the draw list into plain data, so the band workers never reach back into the ops
@@ -196,7 +144,7 @@ final class BandedScanlineRenderer: @unchecked Sendable {
       BandJob(
         source: ops[unchecked: i].color.pixel,
         fillRule: ops[unchecked: i].path.fillRule,
-        lines: banded[i]!)
+        lines: banded[i])
     }
 
     nonisolated(unsafe) let scratch = scratch

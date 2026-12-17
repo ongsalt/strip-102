@@ -32,33 +32,6 @@ class SparseStripRenderer {
     }
   }
 
-  struct StripCacheKey: Hashable {
-    let pathId: Path.ID
-    let affine: Affine
-  }
-
-  /// strips generated straight into one worker's arena; the regions go back to it on eviction.
-  /// Only ever released on the render thread (cache purge or end of frame), never by a worker
-  final class CachedStrips: @unchecked Sendable {
-    let strips: [Strip]
-    private let arena: CoverageArena
-
-    init(strips: [Strip], arena: CoverageArena) {
-      self.strips = strips
-      self.arena = arena
-    }
-
-    deinit {
-      for strip in strips {
-        arena.free(strip.coverageBuffer)
-      }
-    }
-  }
-
-  // TODO: entries for dead paths leak until their address is reused; sweep periodically
-  // render-thread only; workers never touch it
-  var stripsCache: [StripCacheKey: CachedStrips] = [:]
-
   func push(
     ops: Span<DrawOp>,
     // the renderer should also own pixels storage tho
@@ -66,64 +39,26 @@ class SparseStripRenderer {
     width: Int,
     height: Int
   ) {
-
-    // serial prepass: purge dirty paths and resolve cache hits. All cache mutation and all
-    // arena frees happen here on the render thread — the parallel phase only allocates
-    // Collect every dirty id first and purge in one sweep. Filtering per dirty path instead
-    // rebuilds the whole dictionary once per path — O(paths x cache), which is invisible while
-    // geometry is static and quadratic the moment it animates.
-    var dirtyIds: Set<Path.ID> = []
-    for i in 0..<ops.count {
-      let path = ops[unchecked: i].path
-      if path.dirty {
-        // old shape under this id is gone; this also purges entries a freed path
-        // left behind when its storage address gets reused
-        dirtyIds.insert(path.id)
-        path.dirty = false
+    defer {
+      for arena in coverageArenas {
+        arena.reset()
       }
     }
-    if !dirtyIds.isEmpty {
-      stripsCache = stripsCache.filter { !dirtyIds.contains($0.key.pathId) }
-    }
 
-    // resolving hits only after every purge, so a path drawn twice cannot pick up a stale
-    // entry on its first op and a rebuilt one on its second
-    var entries: [CachedStrips?] = []
-    entries.reserveCapacity(ops.count)
-    var misses: [Int] = []
-    for i in 0..<ops.count {
-      let cached = stripsCache[
-        StripCacheKey(pathId: ops[unchecked: i].path.id, affine: ops[unchecked: i].transform)]
-      if cached == nil { misses.append(i) }
-      entries.append(cached)
-    }
-
-    // parallel: rasterize the misses, each worker allocating from its own arena
-    // index = miss index
-    let built = misses.parallelMap(threads: coreCount) { [self] i, thread in
+    // parallel: rasterize every op, each worker allocating from its own arena
+    let entries = (0..<ops.count).parallelMap(threads: coreCount) { [self] i, thread in
       let arena = coverageArenas[thread]
       let scratchBuffer = scratchBuffers[thread]
 
       let lines = ops[unchecked: i].path.breakIntoLines(
         transform: ops[unchecked: i].transform, tolerance: 0.1)
       let tileSet = generateTiles(lines: lines, width: width, height: height)
-      let strips = generateStrips(
+      return generateStrips(
         tiles: tileSet.tiles.span,
         rowBackgrounds: tileSet.rowBackgrounds,
         arena: arena,
         scratchBuffer: scratchBuffer
       )
-
-      return CachedStrips(strips: strips, arena: arena)
-    }
-
-    // serial publish. A key hit twice in one frame just replaces; the orphaned entry stays
-    // alive through `entries` until the frame ends, then returns its regions
-    for (task, i) in misses.enumerated() {
-      let path = ops[unchecked: i].path
-      stripsCache[StripCacheKey(pathId: path.id, affine: ops[unchecked: i].transform)] =
-        built[task]
-      entries[i] = built[task]
     }
 
     // generate per WideTile (screen space) draw commands ??
@@ -131,7 +66,7 @@ class SparseStripRenderer {
 
     // wide tile is in row major for conveniece
     let wideTileCommands = generateWideTileCommands(
-      width: width, height: height, cachedStrips: entries.span, ops: ops, tileSize: TILE_SIZE, threads: coreCount)
+      width: width, height: height, strips: entries.span, ops: ops, tileSize: TILE_SIZE, threads: coreCount)
 
     let tileCount = wideTileCommands.tileCount
     let allCommands = wideTileCommands.commands.span
@@ -164,7 +99,7 @@ struct Tile {
   }
 }
 
-struct Strip {
+struct Strip: @unchecked Sendable {
   var x: UInt16
   var y: UInt16
   var coverageBuffer: UnsafeBufferPointer<Float>
@@ -330,6 +265,9 @@ final class CoverageArena {
       freeRegions.remove(at: insertAt)
     }
     freeRegions.insert(UnsafeMutableBufferPointer(start: start, count: count), at: insertAt)
+  }
+  func reset() {
+    freeRegions = slabs.sorted { $0.baseAddress! < $1.baseAddress! }
   }
 }
 

@@ -5,8 +5,6 @@ public struct SVGError: Error, Sendable {
 }
 
 /// A parsed SVG: its intrinsic size and filled shapes in paint order.
-/// Keep one instance alive across frames so its `Path` values keep their identity for the
-/// renderer's strip and band caches.
 public struct SVG: Sendable {
   public let width: Float
   public let height: Float
@@ -45,8 +43,7 @@ public struct SVG: Sendable {
   }
 }
 
-/// Converts the parsed SVG's shapes into (path, color) pairs in paint order. Build this once
-/// and redraw the same paths so they keep their identity for the renderer's strip cache.
+/// Converts the parsed SVG's shapes into (path, color) pairs in paint order.
 private func svgDrawList(
   _ image: UnsafeMutablePointer<NSVGimage>, verbose: Bool = false
 ) -> [(path: Path, color: Color)] {

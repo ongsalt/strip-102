@@ -6,49 +6,9 @@ import Foundation
 /// carries its own start point, so a subpath boundary is just a discontinuity between
 /// `segments[i - 1].end` and `segments[i].start` (what a `moveTo` used to produce).
 
-public struct Path: Sendable, Equatable, Identifiable {
-  /// mutated only while uniquely referenced (copy-on-write), so the unsynchronized vars are safe
-  private final class Storage: @unchecked Sendable {
-    var segments: [PathSegment]
-    var fillRule: FillRule
-    /// starts true so a cache purges any entries left under this address by a freed path
-    var dirty: Bool = true
-
-    init(segments: [PathSegment], fillRule: FillRule) {
-      self.segments = segments
-      self.fillRule = fillRule
-    }
-  }
-
-  private var storage: Storage
-
-  /// cache key for anything derived from this path; stable across copies until one side mutates.
-  /// A cache must check `dirty` before using it: same id with `dirty` set means the content changed
-  public var id: ObjectIdentifier { ObjectIdentifier(storage) }
-
-  /// set on every mutation. A cache clears it after purging the old entries for `id`
-  public var dirty: Bool {
-    get { storage.dirty }
-    nonmutating set { storage.dirty = newValue }
-  }
-
-  public var segments: [PathSegment] {
-    get { storage.segments }
-    set {
-      ensureUnique()
-      storage.segments = newValue
-      storage.dirty = true
-    }
-  }
-
-  public var fillRule: FillRule {
-    get { storage.fillRule }
-    set {
-      ensureUnique()
-      storage.fillRule = newValue
-      storage.dirty = true
-    }
-  }
+public struct Path: Sendable, Equatable {
+  public var segments: [PathSegment]
+  public var fillRule: FillRule
 
   /// where the next segment starts; the pen position a command list would track
   private var currentPoint: Point
@@ -56,28 +16,19 @@ public struct Path: Sendable, Equatable, Identifiable {
   private var subPathStart: Point
 
   public init(segments: [PathSegment] = [], fillRule: FillRule = .nonZero) {
-    self.storage = Storage(segments: segments, fillRule: fillRule)
+    self.segments = segments
+    self.fillRule = fillRule
     self.currentPoint = segments.last?.end ?? .zero
     self.subPathStart = segments.first?.start ?? .zero
   }
 
   /// value equality of the rendered content; builder state (pen position) does not participate
   public static func == (lhs: Path, rhs: Path) -> Bool {
-    lhs.storage === rhs.storage
-      || (lhs.storage.fillRule == rhs.storage.fillRule
-        && lhs.storage.segments == rhs.storage.segments)
-  }
-
-  private mutating func ensureUnique() {
-    if !isKnownUniquelyReferenced(&storage) {
-      storage = Storage(segments: storage.segments, fillRule: storage.fillRule)
-    }
+    lhs.fillRule == rhs.fillRule && lhs.segments == rhs.segments
   }
 
   private mutating func append(_ segment: PathSegment) {
-    ensureUnique()
-    storage.segments.append(segment)
-    storage.dirty = true
+    segments.append(segment)
   }
 
   public mutating func move(to point: Point) {
@@ -110,7 +61,7 @@ public struct Path: Sendable, Equatable, Identifiable {
 
   /// canvas-style: when the pen is not already at the arc's start, a line connects them first
   public mutating func arc(_ arc: Arc) {
-    if storage.segments.isEmpty {
+    if segments.isEmpty {
       move(to: arc.start)
     } else if currentPoint != arc.start {
       append(.line(Line(currentPoint, arc.start)))
@@ -127,7 +78,7 @@ public struct Path: Sendable, Equatable, Identifiable {
   }
 
   public func subPaths(transform: Affine = .identity) -> SubPathSequence {
-    SubPathSequence(segments: storage.segments, transform: transform)
+    SubPathSequence(segments: segments, transform: transform)
   }
 
   public func breakIntoLines(

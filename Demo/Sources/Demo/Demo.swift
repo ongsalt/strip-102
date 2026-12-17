@@ -12,14 +12,6 @@ struct Demo: ParsableCommand {
     @Flag(help: "Run the render pipeline 1000 times with no file output, for benchmarking.")
     var bench = false
 
-    @Flag(
-        help: """
-            Mark every path dirty each frame so the strip caches never hit. Models animating \
-            geometry: the default benchmark redraws identical paths, so it only measures \
-            compositing.
-            """)
-    var noCache = false
-
     @Option(
         name: .shortAndLong,
         help: "Output file path. Defaults to the input file's own directory.")
@@ -49,8 +41,7 @@ struct Demo: ParsableCommand {
         if file == "triangle" {
             try idk(algorithm: fillAlgorithm)
         } else if bench {
-            try benchSvg(
-                file, scale: scale, algorithm: fillAlgorithm, threads: threads, invalidateEveryFrame: noCache)
+            try benchSvg(file, scale: scale, algorithm: fillAlgorithm, threads: threads)
         } else {
             try importSvg(file, scale: scale, algorithm: fillAlgorithm, output: output, threads: threads)
         }

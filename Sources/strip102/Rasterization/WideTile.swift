@@ -17,7 +17,7 @@ struct WideTileCommands {
 func generateWideTileCommands(
   width: Int,
   height: Int,
-  cachedStrips: Span<SparseStripRenderer.CachedStrips?>,
+  strips: Span<[Strip]>,
   ops: Span<DrawOp>,
   tileSize: Int,
   threads: Int
@@ -39,7 +39,7 @@ func generateWideTileCommands(
       let yEnd = min(yStart + rowChunk, wideTileYCount)
       guard yStart < yEnd else { return }
       walkStrips(
-        ops: ops, strips: cachedStrips, tileSize: tileSize, wideTileXCount: wideTileXCount,
+        ops: ops, strips: strips, tileSize: tileSize, wideTileXCount: wideTileXCount,
         tileCount: tileCount, yStart: yStart, yEnd: yEnd
       ) { index, _ in
         countsBuffer[index] += 1
@@ -75,7 +75,7 @@ func generateWideTileCommands(
         let yEnd = min(yStart + rowChunk, wideTileYCount)
         guard yStart < yEnd else { return }
         walkStrips(
-          ops: ops, strips: cachedStrips, tileSize: tileSize, wideTileXCount: wideTileXCount,
+          ops: ops, strips: strips, tileSize: tileSize, wideTileXCount: wideTileXCount,
           tileCount: tileCount, yStart: yStart, yEnd: yEnd
         ) { index, op in
           let position = cursorBuffer[index]
@@ -93,7 +93,7 @@ func generateWideTileCommands(
 @inline(__always)
 private func walkStrips(
   ops: Span<DrawOp>,
-  strips: Span<SparseStripRenderer.CachedStrips?>,
+  strips: Span<[Strip]>,
   tileSize: Int,
   wideTileXCount: Int,
   tileCount: Int,
@@ -104,7 +104,7 @@ private func walkStrips(
   for i in ops.indices {
     // in tile unit (x, y), end of the last strip emitted on this row
     var lastStripEnd: (x: Int, y: Int)?
-    for strip in strips[i]!.strips {
+    for strip in strips[i] {
       let wideTileY = Int(strip.y)
       guard wideTileY >= yStart && wideTileY < yEnd else { continue }
 
