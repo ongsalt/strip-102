@@ -1,16 +1,19 @@
 import Foundation
-import Synchronization
 
 let TILE_SIZE: Int = 4
 let WIDE_TILE_WIDTH: Int = 256
 
 struct StripSlice: Sendable {
+  static let empty = StripSlice(worker: 0, start: 0, count: 0)
+
   var worker: UInt16
   var start: Int32
   var count: Int32
 }
 
-// so less malloc/free
+/// Per-worker reusable scratch and per-frame strip storage (avoids per-op malloc/free).
+/// Each thread exclusively accesses its own instance during the parallel rasterize pass;
+/// the render thread resets all of them in `defer` once `push` completes.
 final class WorkerContext: @unchecked Sendable {
   // per-op scratch (cleared at the start of each op, keeping capacity)
   var tiles: [Tile] = []
@@ -42,9 +45,28 @@ final class WorkerContext: @unchecked Sendable {
     strips.removeAll(keepingCapacity: true)
     coverageArena.reset()
   }
+
+  /// Rasterizes a single draw op into this worker's strip list and returns its slice.
+  func rasterize(
+    _ op: borrowing DrawOp, workerIndex: Int, width: Int, height: Int, yTileCount: Int
+  ) -> StripSlice {
+    resetOp(yTileCount: yTileCount)
+
+    let lines = op.path.breakIntoLines(transform: op.transform, tolerance: 0.1)
+    generateTiles(lines: lines, width: width, height: height, into: self)
+
+    let start = strips.count
+    generateStrips(
+      tiles: tiles, rowBackgrounds: rowBackgrounds, arena: coverageArena, into: &strips)
+    return StripSlice(
+      worker: UInt16(workerIndex),
+      start: Int32(start),
+      count: Int32(strips.count - start)
+    )
+  }
 }
 
-class SparseStripRenderer {
+final class SparseStripRenderer {
   let coreCount: Int
   let workers: [WorkerContext]
   /// reused per-frame index mapping each op `i` to its slice in `workers[slice.worker].strips`
@@ -55,55 +77,37 @@ class SparseStripRenderer {
     workers = (0..<coreCount).map { _ in WorkerContext() }
   }
 
-  // the renderer should also own pixels storage tho
   func push(
     ops: Span<DrawOp>,
     pixels: inout MutableSpan<Pixel>,
     width: Int,
     height: Int
   ) {
+    guard width > 0, height > 0, ops.count > 0 else { return }
     defer {
       for worker in workers {
         worker.resetFrame()
       }
     }
 
+    // 1. path -> lines -> tiles -> strips (parallel, per-worker storage)
     let yTileCount = (height + TILE_SIZE - 1) / TILE_SIZE
     if opStrips.count < ops.count {
-      opStrips = [StripSlice](
-        repeating: StripSlice(worker: 0, start: 0, count: 0), count: ops.count)
+      opStrips = [StripSlice](repeating: .empty, count: ops.count)
     }
 
-    // 1 path -> many line -> = tile -> less strip
-    // parallel: rasterize every op into its worker's reusable context
     let workers = self.workers
     opStrips.withUnsafeMutableBufferPointer { slices in
       nonisolated(unsafe) let slices = slices
       parallelFor(count: ops.count, threads: coreCount) { i, thread in
-        let worker = workers[thread]
-        worker.resetOp(yTileCount: yTileCount)
-
-        let lines = ops[unchecked: i].path.breakIntoLines(
-          transform: ops[unchecked: i].transform, tolerance: 0.1)
-        // tiles with line on it
-        generateTiles(lines: lines, width: width, height: height, into: worker)
-
-        let start = worker.strips.count
-        generateStrips(
-          tiles: worker.tiles, rowBackgrounds: worker.rowBackgrounds,
-          arena: worker.coverageArena, into: &worker.strips)
-        slices[i] = StripSlice(
-          worker: UInt16(thread),
-          start: Int32(start),
-          count: Int32(worker.strips.count - start)
-        )
+        slices[i] = workers[thread].rasterize(
+          ops[unchecked: i], workerIndex: thread, width: width, height: height,
+          yTileCount: yTileCount)
       }
     }
 
-    // generate per WideTile (screen space) draw commands ??
-    let wideTileXCount = Int((Float(width) / 256).rounded(.up))
-
-    // wide tile is in row major for conveniece
+    // 2. bin strips into per-wide-tile command lists (row-major)
+    let wideTileXCount = (width + WIDE_TILE_WIDTH - 1) / WIDE_TILE_WIDTH
     let wideTileCommands = generateWideTileCommands(
       width: width,
       height: height,
@@ -114,21 +118,18 @@ class SparseStripRenderer {
       threads: coreCount
     )
 
+    // 3. composite each wide tile into the pixel buffer (parallel)
     let tileCount = wideTileCommands.tileCount
     let allCommands = wideTileCommands.commands.span
     let offsets = wideTileCommands.offsets
     pixels.withUnsafeMutableBufferPointer { buffer in
       nonisolated(unsafe) let buffer = buffer
-
       parallelFor(count: tileCount, threads: coreCount) { i, _ in
         let x = i % wideTileXCount
         let y = i / wideTileXCount
-
         drawWideTile(
           x: x, y: y, ops: allCommands.extracting(offsets[i]..<offsets[i + 1]),
-          pixels: buffer.baseAddress!,
-          width: width, height: height
-        )
+          pixels: buffer.baseAddress!, width: width, height: height)
       }
     }
   }
@@ -139,10 +140,6 @@ struct Tile {
   let y: UInt16
   let line: Line
   let hasWinding: Bool
-
-  func sameTile(as other: Tile) -> Bool {
-    other.x == x && other.y == y
-  }
 }
 
 struct Strip: @unchecked Sendable {
@@ -159,7 +156,7 @@ private func tileIndex(_ v: Float) -> Int {
   Int((v / Float(TILE_SIZE)).rounded(.down))
 }
 
-private func generateTiles(lines: consuming [Line], width: Int, height: Int, into worker: WorkerContext) {
+private func generateTiles(lines: borrowing [Line], width: Int, height: Int, into worker: WorkerContext) {
   let xTileCount = (width + TILE_SIZE - 1) / TILE_SIZE
   let yTileCount = (height + TILE_SIZE - 1) / TILE_SIZE
 
@@ -402,6 +399,7 @@ private func computeCoverage(
   }
 }
 
+@inline(__always)
 private func clamp(_ v: SIMD4<Float>, _ lo: SIMD4<Float>, _ hi: SIMD4<Float>) -> SIMD4<Float> {
   v.replacing(with: lo, where: v .< lo).replacing(with: hi, where: v .> hi)
 }
