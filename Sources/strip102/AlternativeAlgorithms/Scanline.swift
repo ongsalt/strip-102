@@ -1,5 +1,3 @@
-import Foundation
-
 /// The working format: premultiplied RGBA, one float per channel, on a 0...255 scale.
 /// Premultiplied because source-over is then a multiply and a fused multiply-add, with no
 /// division anywhere. Everything composites in this type whatever `Pixel` is.

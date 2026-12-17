@@ -1,4 +1,3 @@
-import Foundation
 import strip102
 
 /// Runs the rasterize step `iterations` times against a single parse, with no file I/O.

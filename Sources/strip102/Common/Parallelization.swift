@@ -63,6 +63,13 @@ func getRealCoreCount() -> Int {
 /// shared atomic counter, so uneven task costs balance themselves. `thread` is stable per
 /// worker — use it to index per-thread resources (arenas, scratch buffers)
 func parallelFor(count: Int, threads: Int, _ body: (_ task: Int, _ thread: Int) -> Void) {
+  if threads == 1 {
+    for i in 0..<count {
+      body(i, 0)
+    }
+    return
+  }
+
   nonisolated(unsafe) let body = body
   let next = Atomic(0)
 
@@ -76,7 +83,9 @@ func parallelFor(count: Int, threads: Int, _ body: (_ task: Int, _ thread: Int) 
 }
 
 extension Collection where Index == Int {
-  func parallelMap<Output>(threads: Int, _ body: (_ item: Element, _ thread: Int) -> Output) -> [Output] {
+  func parallelMap<Output>(threads: Int, _ body: (_ item: Element, _ thread: Int) -> Output)
+    -> [Output]
+  {
     Array(unsafeUninitializedCapacity: self.count) { out, wrote in
       wrote = self.count
       nonisolated(unsafe) let buffer = out

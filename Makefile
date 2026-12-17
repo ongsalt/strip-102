@@ -9,6 +9,6 @@ bench: compile
 	perf record -o perf/banded.data --call-graph dwarf Demo/.build/release/Demo tiger.svg --bench --fill banded-scanline
 	perf record -o perf/scanline.data --call-graph dwarf Demo/.build/release/Demo tiger.svg --bench
 
-bench_st_nc: compile
-	perf record -o perf/sparse-strip_st-nc.data --call-graph dwarf Demo/.build/release/Demo tiger.svg --bench --fill sparse-strip --threads 1
-	perf record -o perf/banded_st-nc.data --call-graph dwarf Demo/.build/release/Demo tiger.svg --bench --fill banded-scanline --threads 1
+bench_st: compile
+	perf record -o perf/sparse-strip_st.data --call-graph dwarf Demo/.build/release/Demo tiger.svg --bench --fill sparse-strip --threads 1
+	perf record -o perf/banded_st.data --call-graph dwarf Demo/.build/release/Demo tiger.svg --bench --fill banded-scanline --threads 1

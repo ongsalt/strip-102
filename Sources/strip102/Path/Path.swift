@@ -12,7 +12,7 @@ public enum PathOperation: Sendable, Equatable {
 }
 
 public struct Path: Sendable, Equatable {
-  var operations: [PathOperation]
+  public var operations: [PathOperation]
 }
 
 extension Path {
@@ -63,10 +63,6 @@ extension Path {
     out.reserveCapacity(256)
 
     for subPath in subPaths(transform: transform) {
-      // let area = subPath.shoelace
-      // if area > 0 {
-      //   subPath.reverse()
-      // }
       subPath.writeLines(tolerance: tolerance, into: &out)
     }
 
@@ -103,6 +99,7 @@ public struct SubPath: Sendable, Equatable {
     return copy
   }
 
+  // TODO: stop doing recursive subdivision
   public func writeLines(tolerance: Float = defaultFlattenTolerance, into output: inout [Line]) {
     for segment in segments {
       segment.writeLines(tolerance: tolerance, into: &output)

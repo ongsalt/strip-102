@@ -1,6 +1,3 @@
-import Dispatch
-
-
 enum WideTileDrawOp: @unchecked Sendable {
   case solid(x: UInt16, w: UInt16, Color)
   case aa(x: UInt16, w: UInt16, Color, coverageBuffer: UnsafeBufferPointer<Float>, offset: UInt16)
@@ -34,7 +31,7 @@ func generateWideTileCommands(
   var counts = [Int](repeating: 0, count: tileCount)
   counts.withUnsafeMutableBufferPointer { countsBuffer in
     nonisolated(unsafe) let countsBuffer = countsBuffer
-    DispatchQueue.concurrentPerform(iterations: threadCount) { threadIndex in
+    parallelFor(count: threadCount, threads: threadCount) { _, threadIndex in
       let yStart = threadIndex * rowChunk
       let yEnd = min(yStart + rowChunk, wideTileYCount)
       guard yStart < yEnd else { return }
@@ -70,7 +67,7 @@ func generateWideTileCommands(
 
     writeCursor.withUnsafeMutableBufferPointer { cursorBuffer in
       nonisolated(unsafe) let cursorBuffer = cursorBuffer
-      DispatchQueue.concurrentPerform(iterations: threadCount) { threadIndex in
+      parallelFor(count: threadCount, threads: threadCount) { _, threadIndex in
         let yStart = threadIndex * rowChunk
         let yEnd = min(yStart + rowChunk, wideTileYCount)
         guard yStart < yEnd else { return }

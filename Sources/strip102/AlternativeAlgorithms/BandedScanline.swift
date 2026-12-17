@@ -1,5 +1,3 @@
-import Foundation
-
 /// Rows per band. 16 so one column of a band's accumulator is exactly one `SIMD16<Float>`:
 /// the resolve pass then carries the winding across all 16 rows in a single sweep.
 let BAND_HEIGHT = 16
