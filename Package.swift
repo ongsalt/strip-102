@@ -5,6 +5,12 @@ import PackageDescription
 
 let package = Package(
     name: "strip102",
+    products: [
+        .library(
+            name: "strip102",
+            targets: ["strip102"]
+        )
+    ],
     traits: [
         .trait(
             name: "PixelF32",
@@ -17,19 +23,15 @@ let package = Package(
         ),
         // .default(enabledTraits: ["PixelF32"])
     ],
-    dependencies: [
-        .package(url: "https://github.com/apple/swift-argument-parser", from: "1.7.0")
-    ],
     targets: [
         // Targets are the basic building blocks of a package, defining a module or a test suite.
         // Targets can depend on other targets in this package and products from dependencies.
         .target(name: "Cnanosvg"),
         .target(name: "Cstb"),
 
-        .executableTarget(
+        .target(
             name: "strip102",
             dependencies: [
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 "Cnanosvg",
                 "Cstb",
             ]

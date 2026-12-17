@@ -1,9 +1,53 @@
 import Cnanosvg
-import Foundation
+
+public struct SVGError: Error, Sendable {
+  public let path: String
+}
+
+/// A parsed SVG: its intrinsic size and filled shapes in paint order.
+/// Keep one instance alive across frames so its `Path` values keep their identity for the
+/// renderer's strip and band caches.
+public struct SVG: Sendable {
+  public let width: Float
+  public let height: Float
+  public let shapes: [(path: Path, color: Color)]
+
+  public init(contentsOfFile filename: String, verbose: Bool = false) throws {
+    guard let image = nsvgParseFromFile(filename, "px", 96) else {
+      throw SVGError(path: filename)
+    }
+    defer { nsvgDelete(image) }
+
+    self.width = image.pointee.width
+    self.height = image.pointee.height
+    self.shapes = svgDrawList(image, verbose: verbose)
+  }
+
+  /// Rasterizes this SVG, returning the canvas holding the rendered pixels. The canvas
+  /// frees them when it goes out of scope.
+  public func rasterize(
+    scale: Float = 1.0,
+    algorithm: FillAlgorithm = .default,
+    threads: Int? = nil
+  ) -> Canvas {
+    let width = Int((self.width * scale).rounded(.up))
+    let height = Int((self.height * scale).rounded(.up))
+
+    var canvas = Canvas(width: width, height: height, fillAlgorithm: algorithm, threads: threads)
+    canvas.scale(x: scale, y: scale)
+
+    for (path, color) in shapes {
+      canvas.draw(path, color: color)
+    }
+    canvas.flush()
+
+    return canvas
+  }
+}
 
 /// Converts the parsed SVG's shapes into (path, color) pairs in paint order. Build this once
 /// and redraw the same paths so they keep their identity for the renderer's strip cache.
-func svgDrawList(
+private func svgDrawList(
   _ image: UnsafeMutablePointer<NSVGimage>, verbose: Bool = false
 ) -> [(path: Path, color: Color)] {
   var list: [(path: Path, color: Color)] = []
@@ -58,57 +102,3 @@ func svgDrawList(
 
   return list
 }
-
-/// Rasterizes an already-parsed SVG, returning the canvas holding the RGBA8 pixels. The canvas
-/// frees them when it goes out of scope.
-func rasterizeSvg(
-  _ image: UnsafeMutablePointer<NSVGimage>,
-  scale: Float = 1.0,
-  algorithm: FillAlgorithm = .default,
-  threads: Int? = nil,
-  verbose: Bool = true
-) -> Canvas {
-  let width = Int((image.pointee.width * scale).rounded(.up))
-  let height = Int((image.pointee.height * scale).rounded(.up))
-
-  var canvas = Canvas(width: width, height: height, fillAlgorithm: algorithm, threads: threads)
-  canvas.scale(x: scale, y: scale)
-
-  for (path, color) in svgDrawList(image, verbose: verbose) {
-    canvas.draw(path, color: color)
-  }
-  canvas.flush()
-
-  return canvas
-}
-
-/// Parses an SVG file. The caller owns the returned image and must `nsvgDelete` it.
-func parseSvg(_ filename: String) -> UnsafeMutablePointer<NSVGimage> {
-  guard let image = nsvgParseFromFile(filename, "px", 96) else {
-    fatalError("Cannot parse \(filename)")
-  }
-  return image
-}
-
-func importSvg(
-  _ filename: String, scale: Float = 1.0, algorithm: FillAlgorithm = .default,
-  output: String? = nil, threads: Int? = nil
-) {
-  let clock = ContinuousClock()
-  let start = clock.now
-
-  let parsed = parseSvg(filename)
-  defer { nsvgDelete(parsed) }
-
-  var canvas = rasterizeSvg(parsed, scale: scale, algorithm: algorithm, threads: threads)
-
-  let pngPath =
-    output
-    ?? URL(fileURLWithPath: filename).deletingPathExtension().appendingPathExtension("png").path
-
-  try! canvas.save(to: pngPath)
-
-  print("importSvg(\(filename)) took \(clock.now - start)")
-}
-
-

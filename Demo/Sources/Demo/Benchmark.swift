@@ -1,5 +1,5 @@
-import Cnanosvg
 import Foundation
+import strip102
 
 /// Runs the rasterize step `iterations` times against a single parse, with no file I/O.
 /// The draw list and the canvas are built once and reused across frames like a real app
@@ -14,14 +14,12 @@ func benchSvg(
   /// marks every path dirty each frame, so caches never hit. Models animating geometry, where
   /// the rasterization the cache normally hides has to be paid every frame
   invalidateEveryFrame: Bool = false
-) {
-  let parsed = parseSvg(filename)
-  defer { nsvgDelete(parsed) }
+) throws {
+  let svg = try SVG(contentsOfFile: filename)
+  let drawList = svg.shapes
 
-  let drawList = svgDrawList(parsed)
-
-  let width = Int((parsed.pointee.width * scale).rounded(.up))
-  let height = Int((parsed.pointee.height * scale).rounded(.up))
+  let width = Int((svg.width * scale).rounded(.up))
+  let height = Int((svg.height * scale).rounded(.up))
   var canvas = Canvas(width: width, height: height, fillAlgorithm: algorithm, threads: threads)
   canvas.scale(x: scale, y: scale)
 

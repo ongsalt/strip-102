@@ -5,20 +5,20 @@
             "request": "launch",
             "args": ["tiger.svg", "--fill", "sparse-strip"],
             "cwd": "${workspaceFolder:strip102}",
-            "name": "Debug strip102",
-            "target": "strip102",
+            "name": "Debug Demo",
+            "target": "Demo",
             "configuration": "debug",
-            "preLaunchTask": "swift: Build Debug strip102"
+            "preLaunchTask": "swift: Build Debug Demo"
         },
         {
             "type": "swift",
             "request": "launch",
             "args": [],
             "cwd": "${workspaceFolder:strip102}",
-            "name": "Release strip102",
-            "target": "strip102",
+            "name": "Release Demo",
+            "target": "Demo",
             "configuration": "release",
-            "preLaunchTask": "swift: Build Release strip102"
+            "preLaunchTask": "swift: Build Release Demo"
         }
     ]
 }

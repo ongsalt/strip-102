@@ -1,12 +1,11 @@
-// The Swift Programming Language
-// https://docs.swift.org/swift-book
-
 import ArgumentParser
+import Foundation
+import strip102
 
-extension FillAlgorithm: ExpressibleByArgument {}
+extension FillAlgorithm: @retroactive ExpressibleByArgument {}
 
 @main
-struct strip102: ParsableCommand {
+struct Demo: ParsableCommand {
     @Argument(help: "Path to the SVG file to render.")
     var file: String
 
@@ -46,21 +45,18 @@ struct strip102: ParsableCommand {
         }
     }
 
-    func run() {
+    func run() throws {
         if file == "triangle" {
-            idk(algorithm: fillAlgorithm)
+            try idk(algorithm: fillAlgorithm)
+        } else if bench {
+            try benchSvg(
+                file, scale: scale, algorithm: fillAlgorithm, threads: threads, invalidateEveryFrame: noCache)
         } else {
-            if bench {
-                benchSvg(
-                    file, scale: scale, algorithm: fillAlgorithm, threads: threads, invalidateEveryFrame: noCache)
-            } else {
-                importSvg(file, scale: scale, algorithm: fillAlgorithm, output: output, threads: threads)
-            }
+            try importSvg(file, scale: scale, algorithm: fillAlgorithm, output: output, threads: threads)
         }
     }
 
-    func idk(algorithm: FillAlgorithm) {
-
+    func idk(algorithm: FillAlgorithm) throws {
         var path = Path()
         // path.quad(to: Point(100, 100), control: Point(0, 100))
         let n: Float = 9.0
@@ -68,7 +64,6 @@ struct strip102: ParsableCommand {
         path.line(to: Point(15 * n, 8 * n))
         path.line(to: Point(20 * n, 2 * n))
         path.line(to: Point(19 * n, 2 * n))
-
 
         // let offset = Point(1, 1)
         // path.move(to: offset)
@@ -79,6 +74,25 @@ struct strip102: ParsableCommand {
         var canvas = Canvas(width: 1000, height: 1000, fillAlgorithm: algorithm, threads: threads)
         canvas.draw(path, color: .blue)
         canvas.flush()
-        try! canvas.save(to: "idk.png")
+        try canvas.save(to: "idk.png")
     }
+}
+
+func importSvg(
+    _ filename: String, scale: Float = 1.0, algorithm: FillAlgorithm = .default,
+    output: String? = nil, threads: Int? = nil
+) throws {
+    let clock = ContinuousClock()
+    let start = clock.now
+
+    let svg = try SVG(contentsOfFile: filename, verbose: true)
+    var canvas = svg.rasterize(scale: scale, algorithm: algorithm, threads: threads)
+
+    let pngPath =
+        output
+        ?? URL(fileURLWithPath: filename).deletingPathExtension().appendingPathExtension("png").path
+
+    try canvas.save(to: pngPath)
+
+    print("importSvg(\(filename)) took \(clock.now - start)")
 }

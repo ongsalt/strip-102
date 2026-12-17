@@ -1,7 +1,7 @@
 import Cstb
 
-struct ImageWriteError: Error {
-  let path: String
+public struct ImageWriteError: Error, Sendable {
+  public let path: String
 }
 
 /// Writes the canvas as a PNG via stb_image_write, keeping the alpha channel, so the AA living
