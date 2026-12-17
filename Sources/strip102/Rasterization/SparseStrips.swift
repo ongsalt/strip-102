@@ -160,7 +160,8 @@ private func generateTiles(lines: borrowing [Line], width: Int, height: Int, int
   let xTileCount = (width + TILE_SIZE - 1) / TILE_SIZE
   let yTileCount = (height + TILE_SIZE - 1) / TILE_SIZE
 
-  for line in lines {
+  let l = lines.span
+  for line in l {
     // print(line)
     let yStart = tileIndex(line.start.y)
     let yEnd = tileIndex(line.end.y)
