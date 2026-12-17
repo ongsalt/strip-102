@@ -1,11 +1,17 @@
 import Foundation
 
+public enum FillRule: Sendable, Equatable {
+  case nonZero
+  case evenOdd
+}
+
 /// A recorded, not-yet-rasterized draw. The canvas' transform is baked in when the op is recorded,
 /// so later transform changes do not retroactively move it.
 struct DrawOp {
   var path: Path
   var color: Color
   var transform: Affine
+  var fillRule: FillRule = .nonZero
 }
 
 /// A pixel buffer plus the state a draw needs: the current transformation matrix and the fill

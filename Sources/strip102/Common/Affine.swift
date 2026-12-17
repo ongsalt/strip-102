@@ -1,26 +1,5 @@
 import Foundation
 
-extension Comparable {
-    func clamped(from lowerBound: Self, to upperBound: Self) -> Self {
-        max(min(upperBound, self), lowerBound)
-    }
-}
-
-
-public enum Angle: Sendable, Equatable {
-    case radians(Float)
-    case degrees(Float)
-    case pi(Float)
-
-    var radians: Float {
-        switch self {
-        case .radians(let r): return r
-        case .degrees(let d): return d * .pi / 180
-        case .pi(let p): return p * .pi
-        }
-    }
-}
-
 public struct Affine: Sendable, Equatable, Hashable {
     public var col0: SIMD4<Float>
     public var col1: SIMD4<Float>

@@ -1,30 +1,5 @@
 import Foundation
 
-public typealias Point = SIMD2<Float>
-
-extension SIMD2 where Scalar == Float {
-  @inline(__always)
-  public func lerp(to other: Self, _ t: Float) -> Self {
-    self + (other - self) * t
-  }
-
-  /// z-component of the 3D cross product; signed area of the parallelogram
-  @inline(__always)
-  public func cross(_ other: Self) -> Float {
-    x * other.y - y * other.x
-  }
-
-  @inline(__always)
-  public var lengthSquared: Float {
-    x * x + y * y
-  }
-}
-
-public enum FillRule: Sendable, Equatable {
-  case nonZero
-  case evenOdd
-}
-
 // MARK: - Path
 
 /// Unlike the usual command list, a `Path` stores its segments already resolved: every segment
