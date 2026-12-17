@@ -31,8 +31,8 @@ func generateWideTileCommands(
   var counts = [Int](repeating: 0, count: tileCount)
   counts.withUnsafeMutableBufferPointer { countsBuffer in
     nonisolated(unsafe) let countsBuffer = countsBuffer
-    parallelFor(count: threadCount, threads: threadCount) { _, threadIndex in
-      let yStart = threadIndex * rowChunk
+    parallelFor(count: threadCount, threads: threadCount) { task, _ in
+      let yStart = task * rowChunk
       let yEnd = min(yStart + rowChunk, wideTileYCount)
       guard yStart < yEnd else { return }
       walkStrips(
@@ -67,8 +67,8 @@ func generateWideTileCommands(
 
     writeCursor.withUnsafeMutableBufferPointer { cursorBuffer in
       nonisolated(unsafe) let cursorBuffer = cursorBuffer
-      parallelFor(count: threadCount, threads: threadCount) { _, threadIndex in
-        let yStart = threadIndex * rowChunk
+      parallelFor(count: threadCount, threads: threadCount) { task, _ in
+        let yStart = task * rowChunk
         let yEnd = min(yStart + rowChunk, wideTileYCount)
         guard yStart < yEnd else { return }
         walkStrips(
