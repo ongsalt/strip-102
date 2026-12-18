@@ -204,7 +204,6 @@ final class BandedScanlineRenderer: @unchecked Sendable {
   }
 }
 
-extension BandedScanlineRenderer: Rasterizer {}
 
 /// Trapezoid coverage for one op's lines within one band, scattered into the column-major
 /// accumulator: row `y` lands in lane `y - bandTop`.

@@ -240,29 +240,6 @@ public func fillScanline(
   }
 }
 
-final class ScanlineRenderer {}
-
-extension ScanlineRenderer: Rasterizer {
-  func rasterize(
-    ops: Span<DrawOp>,
-    into pixels: inout MutableSpan<Pixel>,
-    width: Int,
-    height: Int,
-    stride: Int
-  ) {
-    for i in ops.indices {
-      fillScanline(
-        path: ops[unchecked: i].path,
-        color: ops[unchecked: i].color,
-        transform: ops[unchecked: i].transform,
-        fillRule: ops[unchecked: i].fillRule,
-        pixels: &pixels,
-        width: width,
-        height: height,
-        stride: stride)
-    }
-  }
-}
 
 /// Source-over in encoded (non-linear) space, premultiplied: scale the source by coverage, then
 /// one fused multiply-add against the destination. No division, and all four channels at once.

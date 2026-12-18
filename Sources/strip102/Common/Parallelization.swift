@@ -82,6 +82,21 @@ func parallelFor(count: Int, threads: Int, _ body: (_ task: Int, _ thread: Int) 
   }
 }
 
+extension Array {
+  /// Writes the first `count` elements in parallel, calling `body(index, thread)` once per index.
+  mutating func parallelFill(
+    count: Int, threads: Int, _ body: (_ index: Int, _ thread: Int) -> Element
+  ) {
+    precondition(count <= self.count, "parallelFill count exceeds array count")
+    withUnsafeMutableBufferPointer { out in
+      nonisolated(unsafe) let buffer = out
+      parallelFor(count: count, threads: threads) { index, thread in
+        buffer[index] = body(index, thread)
+      }
+    }
+  }
+}
+
 extension Collection where Index == Int {
   func parallelMap<Output>(threads: Int, _ body: (_ item: Element, _ thread: Int) -> Output)
     -> [Output]

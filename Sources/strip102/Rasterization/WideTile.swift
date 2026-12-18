@@ -1,6 +1,6 @@
-enum WideTileDrawOp: @unchecked Sendable {
+enum WideTileDrawOp: Sendable {
   case solid(x: UInt16, w: UInt16, Color)
-  case aa(x: UInt16, w: UInt16, Color, coverageBuffer: UnsafeBufferPointer<Float>, offset: UInt16)
+  case aa(x: UInt16, w: UInt16, Color, worker: UInt16, coverageOffset: Int32)
 }
 
 /// nested array, flatten, with offset table
@@ -15,7 +15,7 @@ func generateWideTileCommands(
   width: Int,
   height: Int,
   stripSlices: Span<StripSlice>,
-  workers: [WorkerContext],
+  workers: Span<WorkerContext>,
   ops: Span<DrawOp>,
   tileSize: Int,
   threads: Int
@@ -92,7 +92,7 @@ func generateWideTileCommands(
 private func walkStrips(
   ops: Span<DrawOp>,
   stripSlices: Span<StripSlice>,
-  workers: [WorkerContext],
+  workers: Span<WorkerContext>,
   tileSize: Int,
   wideTileXCount: Int,
   tileCount: Int,
@@ -105,18 +105,18 @@ private func walkStrips(
     let stripStart = Int(slice.start)
     let stripEnd = stripStart + Int(slice.count)
     guard stripStart < stripEnd else { continue }
-    let worker = workers[Int(slice.worker)]
+    let workerStrips = workers[unchecked: Int(slice.worker)].strips.span
     // in tile unit (x, y), end of the last strip emitted on this row
     var lastStripEnd: (x: Int, y: Int)?
     for s in stripStart..<stripEnd {
-      let strip = worker.strips[s]
+      let strip = workerStrips[unchecked: s]
       let wideTileY = Int(strip.y)
       guard wideTileY >= yStart && wideTileY < yEnd else { continue }
 
       // strip is ordered by x anyway, so by the time we generate .solid it gonna be well form
 
       // in tile unit (w)
-      let coverageWidth = strip.coverageBuffer.count / (tileSize * tileSize)
+      let coverageWidth = Int(strip.width)
       // in tile size
 
       // strip may got split
@@ -175,8 +175,8 @@ private func walkStrips(
             x: currentX,
             w: UInt16(consumed),  // it tile unit, should not overflow
             ops[i].color,
-            coverageBuffer: strip.coverageBuffer,
-            offset: UInt16(currentOffset)
+            worker: slice.worker,
+            coverageOffset: strip.coverageOffset + Int32(currentOffset * TILE_SIZE * TILE_SIZE)
           )
         )
         // x will always be 0 in later iteration
@@ -201,6 +201,7 @@ func drawWideTile(
   x: Int,
   y: Int,
   ops: Span<WideTileDrawOp>,
+  workers: Span<WorkerContext>,
   pixels: UnsafeMutablePointer<Pixel>,  // row major tho
   width: Int,
   height: Int,
@@ -236,20 +237,21 @@ func drawWideTile(
         }
       }
 
-    case .aa(let x, let w, let color, let coverage, let offset):
+    case .aa(let x, let w, let color, let worker, let coverageOffset):
       let startX = tileStartX + Int(x) * TILE_SIZE  // actual pixel
       let endX = min(startX + Int(w) * TILE_SIZE, width)
       // print(" - Executing aa at x=\(startX)...\(endX)")
       guard startX < endX else { continue }
 
       let source = color.pixel
+      let cov = workers[unchecked: Int(worker)].coverage.span
       for column in 0..<(endX - startX) {
         // column major, 4 rows per pixel column
-        let columnStart = (Int(offset) * TILE_SIZE + column) * TILE_SIZE
+        let columnStart = Int(coverageOffset) + column * TILE_SIZE
         // print(coverage, columnStart)
         for row in 0..<rowCount {
           // TODO: fill rule, this is nonzero
-          let opacity = min(abs(coverage[columnStart + row]), 1.0)
+          let opacity = min(abs(cov[unchecked: columnStart + row]), 1.0)
           blend(source, &pixels[(tileStartY + row) * stride + startX + column], opacity)
         }
       }

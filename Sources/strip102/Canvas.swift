@@ -11,16 +11,6 @@ struct DrawOp: Sendable {
   var fillRule: FillRule = .nonZero
 }
 
-protocol Rasterizer: AnyObject {
-  func rasterize(
-    ops: Span<DrawOp>,
-    into pixels: inout MutableSpan<Pixel>,
-    width: Int,
-    height: Int,
-    stride: Int
-  )
-}
-
 // MARK: - Recording
 
 /// Stateless, reusable list of draw operations.
@@ -46,21 +36,59 @@ public struct Recording: Sendable {
 
 // MARK: - Renderer
 
+private enum RasterizerBackend: ~Copyable {
+  case scanline
+  case sparseStrip(SparseStripCache)
+  case bandedScanline(BandedScanlineRenderer)
+
+  mutating func rasterize(
+    ops: Span<DrawOp>,
+    into pixels: inout MutableSpan<Pixel>,
+    width: Int,
+    height: Int,
+    stride: Int
+  ) {
+    switch consume self {
+    case .scanline:
+      self = .scanline
+      for i in ops.indices {
+        fillScanline(
+          path: ops[unchecked: i].path,
+          color: ops[unchecked: i].color,
+          transform: ops[unchecked: i].transform,
+          fillRule: ops[unchecked: i].fillRule,
+          pixels: &pixels,
+          width: width,
+          height: height,
+          stride: stride)
+      }
+    case .sparseStrip(var cache):
+      fillSparseStrips(
+        ops: ops, into: &pixels, width: width, height: height, stride: stride, cache: &cache)
+      self = .sparseStrip(cache)
+    case .bandedScanline(let renderer):
+      self = .bandedScanline(renderer)
+      renderer.rasterize(
+        ops: ops, into: &pixels, width: width, height: height, stride: stride)
+    }
+  }
+}
+
 /// Owns a long-lived rasterizer backend (worker contexts, arenas, scratch buffers) so it stays
 /// warm across frames, resizes, and target surfaces.
 public final class Renderer {
   public let fillAlgorithm: FillAlgorithm
-  private let rasterizer: any Rasterizer
+  private var backend: RasterizerBackend
 
   public init(fillAlgorithm: FillAlgorithm = .default, threads: Int? = nil) {
     if let threads { precondition(threads > 0, "threads must be positive") }
     let threadCount = threads ?? max(1, getRealCoreCount())
     self.fillAlgorithm = fillAlgorithm
-    self.rasterizer =
+    self.backend =
       switch fillAlgorithm {
-      case .scanline: ScanlineRenderer()
-      case .sparseStrip: SparseStripRenderer(threads: threadCount)
-      case .bandedScanline: BandedScanlineRenderer(threads: threadCount)
+      case .scanline: .scanline
+      case .sparseStrip: .sparseStrip(SparseStripCache(threads: threadCount))
+      case .bandedScanline: .bandedScanline(BandedScanlineRenderer(threads: threadCount))
       }
   }
 
@@ -86,7 +114,7 @@ public final class Renderer {
     precondition(
       pixels.count >= (height - 1) * stride + width, "pixel buffer smaller than the image")
 
-    rasterizer.rasterize(
+    backend.rasterize(
       ops: recording.ops.span, into: &pixels, width: width, height: height, stride: stride)
   }
 }
