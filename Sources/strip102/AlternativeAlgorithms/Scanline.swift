@@ -78,7 +78,7 @@ public enum FillAlgorithm: String, CaseIterable, Sendable {
   /// a SIMD16 (one lane per row) winding accumulator.
   case bandedScanline = "banded-scanline"
 
-  public static let `default`: FillAlgorithm = .scanline
+  public static let `default`: FillAlgorithm = .sparseStrip
 }
 
 // To be fair, this one can also `breakIntoLines` in parallel

@@ -16,10 +16,10 @@ func benchSvg(
   let height = Int((svg.height * scale).rounded(.up))
   var surface = Surface(width: width, height: height)
   let renderer = Renderer(fillAlgorithm: algorithm, threads: threads)
+  let transform = Affine.identity.scaled(x: scale, y: scale)
   var recording = Recording()
-  recording.scale(x: scale, y: scale)
   for (path, color) in drawList {
-    recording.fill(path, color: color)
+    recording.fill(path, color: color, transform: transform)
   }
 
   let clock = ContinuousClock()

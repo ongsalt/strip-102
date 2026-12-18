@@ -21,81 +21,22 @@ protocol Rasterizer: AnyObject {
   )
 }
 
-// MARK: - Surface
-
-/// Owned 2D pixel buffer; frees its storage on `deinit`.
-public struct Surface: ~Copyable {
-  public let width: Int
-  public let height: Int
-  /// Row length in pixels (`stride >= width`).
-  public let stride: Int
-  public private(set) var pixels: UnsafeMutableBufferPointer<Pixel>
-
-  public init(width: Int, height: Int, stride: Int? = nil) {
-    let stride = stride ?? width
-    precondition(width > 0 && height > 0, "surface must have a positive size")
-    precondition(stride >= width, "stride must be at least width")
-    self.width = width
-    self.height = height
-    self.stride = stride
-    self.pixels = .allocate(capacity: stride * height)
-    self.pixels.initialize(repeating: .zero)
-  }
-
-  deinit {
-    pixels.deallocate()
-  }
-
-  public mutating func clear(to color: Color = .transparent) {
-    pixels.update(repeating: color.storage)
-  }
-
-  public func save(to path: String) throws {
-    try writePng(
-      pixels: UnsafeBufferPointer(pixels), width: width, height: height, stride: stride, to: path)
-  }
-}
-
 // MARK: - Recording
 
-/// Reusable list of draw operations plus a transform stack.
+/// Stateless, reusable list of draw operations.
 /// `Renderer.render` borrows a `Recording` without clearing it, so it can be replayed across
 /// frames or targets (or built on another thread).
 public struct Recording: Sendable {
-  public var transform: Affine
-  private var transformStack: [Affine] = []
   var ops: [DrawOp] = []
 
   public var count: Int { ops.count }
 
-  public init(transform: Affine = .identity) {
-    self.transform = transform
-  }
+  public init() {}
 
-  public mutating func saveState() { transformStack.append(transform) }
-
-  public mutating func restoreState() {
-    guard let previous = transformStack.popLast() else { return }
-    transform = previous
-  }
-
-  public mutating func withSavedTransform<T>(_ body: (inout Recording) throws -> T) rethrows -> T {
-    saveState()
-    defer { restoreState() }
-    return try body(&self)
-  }
-
-  public mutating func translate(x: Float, y: Float) { transform.translate(x: x, y: y) }
-  public mutating func scale(x: Float, y: Float) { transform.scale(x: x, y: y) }
-  public mutating func rotate(_ angle: Angle) { transform.rotate(angle) }
-  public mutating func concatenate(_ other: Affine) { transform = transform.multiplied(by: other) }
-
-  /// Pass `transform` to override `self.transform` for this op alone.
   public mutating func fill(
-    _ path: Path, color: Color, fillRule: FillRule = .nonZero, transform: Affine? = nil
+    _ path: Path, color: Color, transform: Affine = .identity, fillRule: FillRule = .nonZero
   ) {
-    ops.append(
-      DrawOp(path: path, color: color, transform: transform ?? self.transform, fillRule: fillRule))
+    ops.append(DrawOp(path: path, color: color, transform: transform, fillRule: fillRule))
   }
 
   public mutating func clear(keepingCapacity: Bool = true) {
@@ -152,15 +93,19 @@ public final class Renderer {
 
 // MARK: - Canvas
 
-/// Convenience wrapper combining a `Renderer` and a `Recording`.
+/// Stateful drawing wrapper combining a `Renderer` and a `Recording`.
 /// `render(into:)` flushes `recording` and clears it (keeping capacity).
 public struct Canvas {
   public var recording: Recording
   public let renderer: Renderer
+  public var transform: Affine
+
+  private var transformStack: [Affine] = []
 
   public init(renderer: Renderer, transform: Affine = .identity) {
     self.renderer = renderer
-    self.recording = Recording(transform: transform)
+    self.recording = Recording()
+    self.transform = transform
   }
 
   public init(
@@ -174,13 +119,12 @@ public struct Canvas {
   public var fillAlgorithm: FillAlgorithm { renderer.fillAlgorithm }
   public var pendingCount: Int { recording.count }
 
-  public var transform: Affine {
-    get { recording.transform }
-    set { recording.transform = newValue }
-  }
+  public mutating func saveState() { transformStack.append(transform) }
 
-  public mutating func saveState() { recording.saveState() }
-  public mutating func restoreState() { recording.restoreState() }
+  public mutating func restoreState() {
+    guard let previous = transformStack.popLast() else { return }
+    transform = previous
+  }
 
   public mutating func withSavedTransform<T>(_ body: (inout Canvas) throws -> T) rethrows -> T {
     saveState()
@@ -188,15 +132,16 @@ public struct Canvas {
     return try body(&self)
   }
 
-  public mutating func translate(x: Float, y: Float) { recording.translate(x: x, y: y) }
-  public mutating func scale(x: Float, y: Float) { recording.scale(x: x, y: y) }
-  public mutating func rotate(_ angle: Angle) { recording.rotate(angle) }
-  public mutating func concatenate(_ other: Affine) { recording.concatenate(other) }
+  public mutating func translate(x: Float, y: Float) { transform.translate(x: x, y: y) }
+  public mutating func scale(x: Float, y: Float) { transform.scale(x: x, y: y) }
+  public mutating func rotate(_ angle: Angle) { transform.rotate(angle) }
+  public mutating func concatenate(_ other: Affine) { transform = transform.multiplied(by: other) }
 
+  /// Pass `transform` to override `self.transform` for this op alone.
   public mutating func fill(
     _ path: Path, color: Color, fillRule: FillRule = .nonZero, transform: Affine? = nil
   ) {
-    recording.fill(path, color: color, fillRule: fillRule, transform: transform)
+    recording.fill(path, color: color, transform: transform ?? self.transform, fillRule: fillRule)
   }
 
   public mutating func discard() { recording.clear() }
