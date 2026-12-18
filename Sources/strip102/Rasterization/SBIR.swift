@@ -3,11 +3,12 @@ import Foundation
 // MARK: - Constants
 
 private let SBIR_TILE_H: Int = 4
-private let SBIR_BLOCK_W: Int = 8
+private let SBIR_BLOCK_W: Int = 4
+private let SBIR_BLOCK_SHIFT: Int = 2
 private let SBIR_BLOCKS_PER_WT: Int = 64
-private let SBIR_WIDE_W: Int = SBIR_BLOCK_W * SBIR_BLOCKS_PER_WT  // 512
-/// 64 active 8-pixel blocks + 2 guard blocks (16 ints) so 32-byte aligned block indexing stays safe
-private let SBIR_ROW_VEC_STRIDE: Int = 66  // 66 * 8 = 528 Int32s (2112 bytes, 64B-aligned)
+private let SBIR_WIDE_W: Int = SBIR_BLOCK_W * SBIR_BLOCKS_PER_WT  // 256
+/// 64 active 4-pixel blocks + 2 guard blocks (8 ints) so 16-byte aligned block indexing stays safe
+private let SBIR_ROW_VEC_STRIDE: Int = 66  // 66 * 4 = 264 Int32s (1056 bytes)
 
 private let SBIR_FP_ONE: Int32 = 1 << 20  // 1_048_576
 private let SBIR_FP_TWO: Int32 = 1 << 21  // 2_097_152
@@ -97,7 +98,7 @@ private struct OpMeta: BitwiseCopyable {
   var isOpaque: Bool = false
 }
 
-/// One DrawOp's footprint inside a single 512x4 Wide Tile.
+/// One DrawOp's footprint inside a single 256x4 Wide Tile.
 private struct TileOpEntry: BitwiseCopyable {
   var wLeft: SIMD4<Int32>
   var footprintMask: UInt64
@@ -139,10 +140,11 @@ private struct BinBandArena: ~Copyable {
   }
 }
 
-/// 64 micro-blocks x 4 rows x 4 channels (R, G, B, T) of `SIMD8<Float>` + 4 rows of `delta2`.
+/// 64 micro-blocks x 4 rows x 4 channels (R, G, B, T) of `SIMD4<Float>` (16 KB)
+/// + 4 rows of `delta2` `SIMD4<Int32>` (4.2 KB) = ~20.2 KB, fitting inside a 32 KB L1D cache.
 private struct TileWorkerScratch {
-  var delta2Vecs: UnsafeMutablePointer<SIMD8<Int32>>
-  var planarAcc: UnsafeMutablePointer<SIMD8<Float>>
+  var delta2Vecs: UnsafeMutablePointer<SIMD4<Int32>>
+  var planarAcc: UnsafeMutablePointer<SIMD4<Float>>
 
   init() {
     let d2Count = SBIR_TILE_H * SBIR_ROW_VEC_STRIDE
@@ -848,8 +850,8 @@ private func visitSingleWideTilePrim(
     wTotalInTile &+= quantizedRowDy(
       yStart: prPtr.pointee.p0.y, yEnd: prPtr.pointee.endPoint.y, yBand0: yBand0)
   }
-  let b0 = max(0, fastFloor(x0) >> 3)
-  let b1 = min(63, (fastFloor(x1) + 2) >> 3)
+  let b0 = max(0, fastFloor(x0) >> SBIR_BLOCK_SHIFT)
+  let b1 = min(63, (fastFloor(x1) + 2) >> SBIR_BLOCK_SHIFT)
   if b0 < minBlock { minBlock = b0 }
   if b1 > maxBlock { maxBlock = b1 }
 }
@@ -904,7 +906,15 @@ private func binRowBand(
         var wLeft = SIMD4<Int32>.zero
         var wTotalInTile = SIMD4<Int32>.zero
         let opFrameMark = arena.frame.mark()
-        var primRefs = BumpArray<Int32>()
+        let pCap: Int
+        if let rowOffsets = meta.rowOffsets {
+          let rOff = wy - Int(meta.wyMin)
+          pCap = Int(rowOffsets[rOff + 1] - rowOffsets[rOff])
+        } else {
+          pCap = Int(meta.primCount)
+        }
+        guard pCap > 0 else { continue }
+        var primRefs = BumpArray<Int32>(capacity: pCap, in: &arena.frame)
         var minBlock = 64
         var maxBlock = -1
 
@@ -996,14 +1006,6 @@ private func binRowBand(
         continue
       }
 
-      countsPtr.update(repeating: 0, count: wideTileXCount)
-      wDiffPtr.update(repeating: .zero, count: wideTileXCount + 1)
-      minBPtr.update(repeating: 64, count: wideTileXCount)
-      maxBPtr.update(repeating: -1, count: wideTileXCount)
-
-      let opScratchMark = arena.scratch.mark()
-      var wxPrimScratch = BumpArray<WxPrimItem>(capacity: 64, in: &arena.scratch)
-
       let loopStart: Int
       let loopEnd: Int
       let rowPrimsPtr = meta.rowPrims
@@ -1015,6 +1017,17 @@ private func binRowBand(
         loopStart = 0
         loopEnd = Int(meta.primCount)
       }
+      let spanLen = loopEnd - loopStart
+      guard spanLen > 0 else { continue }
+
+      countsPtr.update(repeating: 0, count: wideTileXCount)
+      wDiffPtr.update(repeating: .zero, count: wideTileXCount + 1)
+      minBPtr.update(repeating: 64, count: wideTileXCount)
+      maxBPtr.update(repeating: -1, count: wideTileXCount)
+
+      let opScratchMark = arena.scratch.mark()
+      let wxScratchBase = arena.scratch.allocate(WxPrimItem.self, count: spanLen).baseAddress!
+      var wxScratchCount = 0
 
       for iter in loopStart..<loopEnd {
         let primIdx = rowPrimsPtr != nil ? rowPrimsPtr![iter] : Int32(iter)
@@ -1024,10 +1037,9 @@ private func binRowBand(
         }
         if x0 >= Float(wideTileXCount * SBIR_WIDE_W) { continue }
 
-        let dY4 = quantizedRowDy(
-          yStart: prPtr.pointee.p0.y, yEnd: prPtr.pointee.endPoint.y, yBand0: yBand0)
         if x1 <= 0 {
-          wDiffPtr[0] &+= dY4
+          wDiffPtr[0] &+= quantizedRowDy(
+            yStart: prPtr.pointee.p0.y, yEnd: prPtr.pointee.endPoint.y, yBand0: yBand0)
           continue
         }
 
@@ -1037,14 +1049,15 @@ private func binRowBand(
         let wx1 = min(wideTileXCount - 1, rawWx1)
 
         if wx0 <= wx1 {
-          wxPrimScratch.append(WxPrimItem(primIdx: primIdx, wx0: wx0, wx1: wx1), in: &arena.scratch)
+          wxScratchBase[wxScratchCount] = WxPrimItem(primIdx: primIdx, wx0: wx0, wx1: wx1)
+          wxScratchCount &+= 1
           for wx in wx0...wx1 {
             countsPtr[wx] &+= 1
             let tileX0 = Float(wx * SBIR_WIDE_W)
             let lx0 = max(0.0, x0 - tileX0)
             let lx1 = min(Float(SBIR_WIDE_W), x1 - tileX0)
-            let b0 = Int32(max(0, Int(lx0) >> 3))
-            let b1 = Int32(min(63, (Int(lx1) + 2) >> 3))
+            let b0 = Int32(max(0, Int(lx0) >> SBIR_BLOCK_SHIFT))
+            let b1 = Int32(min(63, (Int(lx1) + 2) >> SBIR_BLOCK_SHIFT))
             if b0 < minBPtr[wx] { minBPtr[wx] = b0 }
             if b1 > maxBPtr[wx] { maxBPtr[wx] = b1 }
           }
@@ -1052,7 +1065,8 @@ private func binRowBand(
 
         let rightStart = max(0, rawWx1 + 1)
         if rightStart < wideTileXCount {
-          wDiffPtr[rightStart] &+= dY4
+          wDiffPtr[rightStart] &+= quantizedRowDy(
+            yStart: prPtr.pointee.p0.y, yEnd: prPtr.pointee.endPoint.y, yBand0: yBand0)
         }
       }
 
@@ -1067,9 +1081,8 @@ private func binRowBand(
         for wx in 0..<wideTileXCount {
           countsPtr[wx] = offPtr[wx]
         }
-        let scratchPtr = wxPrimScratch.immutableBuffer.baseAddress!
-        for sIdx in 0..<wxPrimScratch.count {
-          let item = scratchPtr[sIdx]
+        for sIdx in 0..<wxScratchCount {
+          let item = wxScratchBase[sIdx]
           for wx in item.wx0...item.wx1 {
             let pos = Int(countsPtr[wx])
             refsBase![pos] = item.primIdx
@@ -1174,7 +1187,168 @@ private func addImpulse4(
   rowBase[col &+ 3] &+= t3
 }
 
-/// Emits O(1) Dual-Conservation Second-Order B-Spline impulses (`\delta^2`) across all 4 rows
+/// Cold path for shallow row spans (`c1 >= c0 + 2`, crossing 2+ pixel boundaries).
+@inline(never)
+private func emitShallowRowSpanImpulse(
+  c0: Int,
+  c1: Int,
+  xL: Float,
+  xR: Float,
+  dY: Int32,
+  rowPtr: UnsafeMutablePointer<Int32>,
+  impulseMask: inout UInt64
+) {
+  let fL = xL - Float(c0)
+  let fR = xR - Float(c1)
+  let dx = xR - xL
+  let m = Float(dY) / dx
+  let M = fastRoundInt32(m)
+  let omfL = 1.0 - fL
+  let omfR = 1.0 - fR
+
+  let a0 = fastRoundInt32(0.5 * m * omfL * omfL)
+  let a2 = fastRoundInt32(0.5 * m * fL * fL)
+  let a1 = M &- a0 &- a2
+
+  let b0 = -fastRoundInt32(0.5 * m * omfR * omfR)
+  let b2 = Int32(c1 &- c0) &* M &+ a0 &- a2 &+ b0 &- dY
+  let b1 = -M &- b0 &- b2
+
+  addImpulse3(at: c0, rowBase: rowPtr, a0: a0, a1: a1, a2: a2)
+  addImpulse3(at: c1, rowBase: rowPtr, a0: b0, a1: b1, a2: b2)
+
+  let b0Lo = c0 >> SBIR_BLOCK_SHIFT
+  let b0Hi = (c0 &+ 2) >> SBIR_BLOCK_SHIFT
+  let b1Lo = c1 >> SBIR_BLOCK_SHIFT
+  let b1Hi = (c1 &+ 2) >> SBIR_BLOCK_SHIFT
+  impulseMask |= UInt64(1) &<< b0Lo
+  impulseMask |= b0Hi < 64 ? (UInt64(1) &<< b0Hi) : 0
+  impulseMask |= b1Lo < 64 ? (UInt64(1) &<< b1Lo) : 0
+  impulseMask |= b1Hi < 64 ? (UInt64(1) &<< b1Hi) : 0
+}
+
+/// Emits O(1) Dual-Conservation Second-Order B-Spline impulses for a single row span `[xL, xR]`
+/// guaranteed to lie inside `[0, SBIR_WIDE_W]` with `xL <= xR` and `dY != 0`.
+/// Unifies 0-crossing (`c0 == c1`) and 1-crossing (`c1 == c0 + 1`) into a single branchless kernel.
+@inline(__always)
+private func emitRowSpanImpulse(
+  xL: Float,
+  xR: Float,
+  dY: Int32,
+  rowPtr: UnsafeMutablePointer<Int32>,
+  impulseMask: inout UInt64
+) {
+  let c0 = Int(xL)
+  if c0 >= SBIR_WIDE_W { return }
+  let c1 = Int(xR)
+
+  if c1 <= c0 &+ 1 {
+    let fc0 = Float(c0)
+    let u0 = xL - fc0
+    let u1 = xR - fc0
+    let uMid = min(u1, 1.0)
+    let len0 = uMid - u0
+    let len1 = u1 - uMid
+    let total = u1 - u0
+    let frac0: Float = total > 1e-6 ? (len0 / total) : 1.0
+    let dY0 = fastRoundInt32(Float(dY) * frac0)
+    let dY1 = dY &- dY0
+    let a0 = fastRoundInt32(Float(dY0) * (1.0 - 0.5 * (u0 + uMid)))
+    let b1 = fastRoundInt32(Float(dY1) * (0.5 * len1))
+    let t1 = dY &- 2 &* a0 &- b1
+    let t2 = a0 &+ 2 &* b1 &- dY
+    addImpulse4(at: c0, rowBase: rowPtr, t0: a0, t1: t1, t2: t2, t3: -b1)
+
+    let bLo = c0 >> SBIR_BLOCK_SHIFT
+    let bHi = (c0 &+ 3) >> SBIR_BLOCK_SHIFT
+    impulseMask |= (UInt64(1) &<< bLo) | (bHi < 64 ? (UInt64(1) &<< bHi) : 0)
+  } else {
+    emitShallowRowSpanImpulse(
+      c0: c0, c1: c1, xL: xL, xR: xR, dY: dY,
+      rowPtr: rowPtr, impulseMask: &impulseMask
+    )
+  }
+}
+
+/// Cold path for segments that straddle `firstVisX` or `lastVisEndX`.
+@inline(never)
+private func emitLineImpulses4Clipped(
+  rLo: Int,
+  rHi: Int,
+  y0: SIMD4<Float>,
+  y1: SIMD4<Float>,
+  qY0: SIMD4<Int32>,
+  qY1: SIMD4<Int32>,
+  rawX0: SIMD4<Float>,
+  rawX1: SIMD4<Float>,
+  firstVisX: Float,
+  lastVisEndX: Float,
+  rawD2Base: UnsafeMutablePointer<Int32>,
+  wInit: inout SIMD4<Int32>,
+  impulseMask: inout UInt64
+) {
+  let rowIntStride = SBIR_ROW_VEC_STRIDE * SBIR_BLOCK_W
+  for r in rLo...rHi {
+    var Ya = qY0[r]
+    var Yb = qY1[r]
+    if Ya == Yb { continue }
+
+    let xa = rawX0[r]
+    let xb = rawX1[r]
+    let ya = y0[r] - Float(r)
+    let yb = y1[r] - Float(r)
+
+    var xL: Float
+    var xR: Float
+    var yAtL: Float
+    var yAtR: Float
+    let dirLR = xa <= xb
+    if dirLR {
+      xL = xa; xR = xb; yAtL = ya; yAtR = yb
+    } else {
+      xL = xb; xR = xa; yAtL = yb; yAtR = ya
+    }
+
+    if xL >= lastVisEndX { continue }
+    if xR <= firstVisX {
+      wInit[r] &+= (Yb &- Ya)
+      continue
+    }
+
+    if xL < firstVisX {
+      let t = (firstVisX - xL) / (xR - xL)
+      let yCross = (yAtL + t * (yAtR - yAtL)).clamped(from: 0, to: 1)
+      let YCross = fastRoundInt32(yCross * SBIR_FP_SCALE)
+      if dirLR {
+        wInit[r] &+= (YCross &- Ya)
+        Ya = YCross
+      } else {
+        wInit[r] &+= (Yb &- YCross)
+        Yb = YCross
+      }
+      xL = firstVisX
+      yAtL = yCross
+    }
+
+    if xR > lastVisEndX {
+      let t = (lastVisEndX - xL) / (xR - xL)
+      let yCross = (yAtL + t * (yAtR - yAtL)).clamped(from: 0, to: 1)
+      let YCross = fastRoundInt32(yCross * SBIR_FP_SCALE)
+      if dirLR { Yb = YCross } else { Ya = YCross }
+      xR = lastVisEndX
+    }
+
+    let dY = Yb &- Ya
+    if dY == 0 { continue }
+    emitRowSpanImpulse(
+      xL: xL, xR: xR, dY: dY,
+      rowPtr: rawD2Base + r * rowIntStride,
+      impulseMask: &impulseMask
+    )
+  }
+}
+
+/// Emits O(1) Dual-Conservation Second-Order B-Spline impulses (`\delta^2`) across touched rows
 /// of a Wide Tile for a single line segment `(sx, sy) -> (ex, ey)` (in Wide-Tile-local X, global Y).
 @inline(__always)
 private func emitLineImpulses4(
@@ -1188,18 +1362,17 @@ private func emitLineImpulses4(
   lastVisEndX: Float,
   rawD2Base: UnsafeMutablePointer<Int32>,
   wInit: inout SIMD4<Int32>,
-  impulseMask: inout UInt64,
-  guardDirty: inout Bool
+  impulseMask: inout UInt64
 ) {
   let dy = ey - sy
   guard abs(dy) >= 1e-7 else { return }
 
   let relSy = sy - tileStartY
   let relEy = ey - tileStartY
+  let minRelY = min(relSy, relEy)
+  let maxRelY = max(relSy, relEy)
   let fRowCount = Float(rowCount)
-  if (relSy <= 0 && relEy <= 0) || (relSy >= fRowCount && relEy >= fRowCount) {
-    return
-  }
+  if maxRelY <= 0 || minRelY >= fRowCount { return }
 
   let segMinX = min(sx, ex)
   if segMinX >= lastVisEndX { return }
@@ -1232,140 +1405,34 @@ private func emitLineImpulses4(
 
   let qY0 = fastRoundInt32x4((y0 - rows) * SBIR_FP_SCALE)
   let qY1 = fastRoundInt32x4((y1 - rows) * SBIR_FP_SCALE)
-  let rowIntStride = SBIR_ROW_VEC_STRIDE * SBIR_BLOCK_W
 
-  for r in 0..<rowCount {
-    var Ya = qY0[r]
-    var Yb = qY1[r]
-    if Ya == Yb { continue }
+  let rLo = minRelY <= 0 ? 0 : Int(minRelY)
+  let rHi = min(rowCount - 1, Int(maxRelY))
+  if rLo > rHi { return }
 
-    let xa = rawX0[r]
-    let xb = rawX1[r]
-    let ya = y0[r] - Float(r)
-    let yb = y1[r] - Float(r)
-
-    var xL: Float
-    var xR: Float
-    var yAtL: Float
-    var yAtR: Float
-    let dirLR = xa <= xb
-    if dirLR {
-      xL = xa
-      xR = xb
-      yAtL = ya
-      yAtR = yb
-    } else {
-      xL = xb
-      xR = xa
-      yAtL = yb
-      yAtR = ya
+  // Hot unclipped fast path (~95% of segments): zero horizontal clipping or dirLR branches!
+  if segMinX >= firstVisX && segMaxX < lastVisEndX {
+    let rowIntStride = SBIR_ROW_VEC_STRIDE * SBIR_BLOCK_W
+    for r in rLo...rHi {
+      let dY = qY1[r] &- qY0[r]
+      if dY == 0 { continue }
+      let xa = rawX0[r]
+      let xb = rawX1[r]
+      emitRowSpanImpulse(
+        xL: min(xa, xb), xR: max(xa, xb), dY: dY,
+        rowPtr: rawD2Base + r * rowIntStride,
+        impulseMask: &impulseMask
+      )
     }
-
-    if xL >= lastVisEndX { continue }
-    if xR <= firstVisX {
-      wInit[r] &+= (Yb &- Ya)
-      continue
-    }
-
-    if xL < firstVisX {
-      let t = (firstVisX - xL) / (xR - xL)
-      let yCross = (yAtL + t * (yAtR - yAtL)).clamped(from: 0, to: 1)
-      let YCross = fastRoundInt32(yCross * SBIR_FP_SCALE)
-      if dirLR {
-        wInit[r] &+= (YCross &- Ya)
-        Ya = YCross
-      } else {
-        wInit[r] &+= (Yb &- YCross)
-        Yb = YCross
-      }
-      xL = firstVisX
-      yAtL = yCross
-    }
-
-    if xR > lastVisEndX {
-      let t = (lastVisEndX - xL) / (xR - xL)
-      let yCross = (yAtL + t * (yAtR - yAtL)).clamped(from: 0, to: 1)
-      let YCross = fastRoundInt32(yCross * SBIR_FP_SCALE)
-      if dirLR {
-        Yb = YCross
-      } else {
-        Ya = YCross
-      }
-      xR = lastVisEndX
-    }
-
-    let dY = Yb &- Ya
-    if dY == 0 { continue }
-
-    let c0 = Int(xL)
-    if c0 >= SBIR_WIDE_W { continue }
-    let c1 = Int(xR)
-
-    let fL = xL - Float(c0)
-    let fR = xR - Float(c1)
-    let rowPtr = rawD2Base + r * rowIntStride
-
-    if c0 == c1 {
-      let fMid = 0.5 * (fL + fR)
-      let a0 = fastRoundInt32(Float(dY) * (1.0 - fMid))
-      let a2 = a0 &- dY
-      let a1 = -a0 &- a2
-      addImpulse3(at: c0, rowBase: rowPtr, a0: a0, a1: a1, a2: a2)
-
-      let bLo = c0 >> 3
-      let bHi = (c0 &+ 2) >> 3
-      impulseMask |= UInt64(1) &<< bLo
-      if bHi < 64 { impulseMask |= UInt64(1) &<< bHi } else { guardDirty = true }
-    } else if c1 == c0 &+ 1 {
-      let d0 = 1.0 - fL
-      let d1 = fR
-      let dx = d0 + d1
-      if dx <= 1e-6 {
-        addImpulse3(at: c0, rowBase: rowPtr, a0: 0, a1: dY, a2: -dY)
-      } else {
-        let r0 = d0 / dx
-        let r1 = 1.0 - r0
-        let fdY = Float(dY)
-        let t0 = fastRoundInt32(0.5 * fdY * r0 * d0)
-        let t3 = -fastRoundInt32(0.5 * fdY * r1 * d1)
-        let t2 = t0 &- 2 &* t3 &- dY
-        let t1 = -t0 &- t2 &- t3
-        addImpulse4(at: c0, rowBase: rowPtr, t0: t0, t1: t1, t2: t2, t3: t3)
-      }
-
-      let bLo = c0 >> 3
-      let bHi = (c0 &+ 3) >> 3
-      impulseMask |= UInt64(1) &<< bLo
-      if bHi < 64 { impulseMask |= UInt64(1) &<< bHi } else { guardDirty = true }
-    } else {
-      let dx = xR - xL
-      let m = Float(dY) / dx
-      let M = fastRoundInt32(m)
-      let omfL = 1.0 - fL
-      let omfR = 1.0 - fR
-
-      let a0 = fastRoundInt32(0.5 * m * omfL * omfL)
-      let a2 = fastRoundInt32(0.5 * m * fL * fL)
-      let a1 = M &- a0 &- a2
-
-      let b0 = -fastRoundInt32(0.5 * m * omfR * omfR)
-      let b2 = Int32(c1 &- c0) &* M &+ a0 &- a2 &+ b0 &- dY
-      let b1 = -M &- b0 &- b2
-
-      addImpulse3(at: c0, rowBase: rowPtr, a0: a0, a1: a1, a2: a2)
-      addImpulse3(at: c1, rowBase: rowPtr, a0: b0, a1: b1, a2: b2)
-
-      let b0Lo = c0 >> 3
-      let b0Hi = (c0 &+ 2) >> 3
-      impulseMask |= UInt64(1) &<< b0Lo
-      if b0Hi < 64 { impulseMask |= UInt64(1) &<< b0Hi } else { guardDirty = true }
-
-      let b1Lo = c1 >> 3
-      let b1Hi = (c1 &+ 2) >> 3
-      if b1Lo < 64 { impulseMask |= UInt64(1) &<< b1Lo } else { guardDirty = true }
-      if b1Hi < 64 { impulseMask |= UInt64(1) &<< b1Hi } else { guardDirty = true }
-    }
+    return
   }
+
+  emitLineImpulses4Clipped(
+    rLo: rLo, rHi: rHi, y0: y0, y1: y1, qY0: qY0, qY1: qY1,
+    rawX0: rawX0, rawX1: rawX1, firstVisX: firstVisX, lastVisEndX: lastVisEndX,
+    rawD2Base: rawD2Base, wInit: &wInit,
+    impulseMask: &impulseMask
+  )
 }
 
 /// Evaluates a visible symbolic primitive directly in registers into `delta2Vecs` (zero `[Line]`
@@ -1380,8 +1447,7 @@ private func rasterizeSymbolicPrim(
   lastVisEndX: Float,
   rawD2Base: UnsafeMutablePointer<Int32>,
   wInit: inout SIMD4<Int32>,
-  impulseMask: inout UInt64,
-  guardDirty: inout Bool
+  impulseMask: inout UInt64
 ) {
   let lxMin = primPtr.pointee.xMin - tileStartX
   if lxMin >= lastVisEndX { return }
@@ -1404,7 +1470,7 @@ private func rasterizeSymbolicPrim(
       tileStartY: tileStartY, rowCount: rowCount,
       firstVisX: firstVisX, lastVisEndX: lastVisEndX,
       rawD2Base: rawD2Base, wInit: &wInit,
-      impulseMask: &impulseMask, guardDirty: &guardDirty
+      impulseMask: &impulseMask
     )
     return
   }
@@ -1429,16 +1495,16 @@ private func rasterizeSymbolicPrim(
           tileStartY: tileStartY, rowCount: rowCount,
           firstVisX: firstVisX, lastVisEndX: lastVisEndX,
           rawD2Base: rawD2Base, wInit: &wInit,
-          impulseMask: &impulseMask, guardDirty: &guardDirty
+          impulseMask: &impulseMask
         )
         let arch = -(1.0 / 3.0) * ((q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y))
         let dA = fastRoundInt32(arch * SBIR_FP_SCALE)
         if dA != 0 {
           let rowPtr = rawD2Base + cy0 * (SBIR_ROW_VEC_STRIDE * SBIR_BLOCK_W)
           addImpulse3(at: cx0, rowBase: rowPtr, a0: dA, a1: -2 &* dA, a2: dA)
-          let bHi = (cx0 &+ 2) >> 3
-          impulseMask |= UInt64(1) &<< (cx0 >> 3)
-          if bHi < 64 { impulseMask |= UInt64(1) &<< bHi } else { guardDirty = true }
+          let bHi = (cx0 &+ 2) >> SBIR_BLOCK_SHIFT
+          impulseMask |= UInt64(1) &<< (cx0 >> SBIR_BLOCK_SHIFT)
+          impulseMask |= bHi < 64 ? (UInt64(1) &<< bHi) : 0
         }
         return
       }
@@ -1462,7 +1528,7 @@ private func rasterizeSymbolicPrim(
             tileStartY: tileStartY, rowCount: rowCount,
             firstVisX: firstVisX, lastVisEndX: lastVisEndX,
             rawD2Base: rawD2Base, wInit: &wInit,
-            impulseMask: &impulseMask, guardDirty: &guardDirty
+            impulseMask: &impulseMask
           )
         }
         p = next
@@ -1474,7 +1540,7 @@ private func rasterizeSymbolicPrim(
         tileStartY: tileStartY, rowCount: rowCount,
         firstVisX: firstVisX, lastVisEndX: lastVisEndX,
         rawD2Base: rawD2Base, wInit: &wInit,
-        impulseMask: &impulseMask, guardDirty: &guardDirty
+        impulseMask: &impulseMask
       )
     }
     return
@@ -1501,7 +1567,7 @@ private func rasterizeSymbolicPrim(
         tileStartY: tileStartY, rowCount: rowCount,
         firstVisX: firstVisX, lastVisEndX: lastVisEndX,
         rawD2Base: rawD2Base, wInit: &wInit,
-        impulseMask: &impulseMask, guardDirty: &guardDirty
+        impulseMask: &impulseMask
       )
       let v1 = c1 - c0
       let v2 = c2 - c0
@@ -1511,9 +1577,9 @@ private func rasterizeSymbolicPrim(
       if dA != 0 {
         let rowPtr = rawD2Base + cy0 * (SBIR_ROW_VEC_STRIDE * SBIR_BLOCK_W)
         addImpulse3(at: cx0, rowBase: rowPtr, a0: dA, a1: -2 &* dA, a2: dA)
-        let bHi = (cx0 &+ 2) >> 3
-        impulseMask |= UInt64(1) &<< (cx0 >> 3)
-        if bHi < 64 { impulseMask |= UInt64(1) &<< bHi } else { guardDirty = true }
+        let bHi = (cx0 &+ 2) >> SBIR_BLOCK_SHIFT
+        impulseMask |= UInt64(1) &<< (cx0 >> SBIR_BLOCK_SHIFT)
+        impulseMask |= bHi < 64 ? (UInt64(1) &<< bHi) : 0
       }
       return
     }
@@ -1542,7 +1608,7 @@ private func rasterizeSymbolicPrim(
           tileStartY: tileStartY, rowCount: rowCount,
           firstVisX: firstVisX, lastVisEndX: lastVisEndX,
           rawD2Base: rawD2Base, wInit: &wInit,
-          impulseMask: &impulseMask, guardDirty: &guardDirty
+          impulseMask: &impulseMask
         )
       }
       p = next
@@ -1554,7 +1620,7 @@ private func rasterizeSymbolicPrim(
       tileStartY: tileStartY, rowCount: rowCount,
       firstVisX: firstVisX, lastVisEndX: lastVisEndX,
       rawD2Base: rawD2Base, wInit: &wInit,
-      impulseMask: &impulseMask, guardDirty: &guardDirty
+      impulseMask: &impulseMask
     )
   }
 }
@@ -1562,31 +1628,28 @@ private func rasterizeSymbolicPrim(
 // MARK: - Row-Major SIMD Prefix Sum, Fill-Rule Resolution & Planar ST-FTB Compositing
 
 @inline(__always)
-private func prefixSum8(_ v: SIMD8<Int32>, carry: inout Int32) -> SIMD8<Int32> {
-  let s1 = SIMD8<Int32>(0, v[0], v[1], v[2], v[3], v[4], v[5], v[6])
+private func prefixSum4(_ v: SIMD4<Int32>, carry: inout Int32) -> SIMD4<Int32> {
+  let s1 = SIMD4<Int32>(0, v[0], v[1], v[2])
   let a1 = v &+ s1
-  let s2 = SIMD8<Int32>(0, 0, a1[0], a1[1], a1[2], a1[3], a1[4], a1[5])
-  let a2 = a1 &+ s2
-  let s4 = SIMD8<Int32>(0, 0, 0, 0, a2[0], a2[1], a2[2], a2[3])
-  let a3 = a2 &+ s4 &+ SIMD8<Int32>(repeating: carry)
-  carry = a3[7]
-  return a3
+  let s2 = SIMD4<Int32>(0, 0, a1[0], a1[1])
+  let a2 = a1 &+ s2 &+ SIMD4<Int32>(repeating: carry)
+  carry = a2[3]
+  return a2
 }
 
 @inline(__always)
-private func resolveCoverage8(_ wVec: SIMD8<Int32>, fillRule: FillRule) -> SIMD8<Float> {
-  switch fillRule {
-  case .nonZero:
+private func resolveCoverage4(_ wVec: SIMD4<Int32>, isNonZero: Bool) -> SIMD4<Float> {
+  if isNonZero {
     let neg = .zero &- wVec
     let mag = wVec.replacing(with: neg, where: wVec .< .zero)
-    let one = SIMD8<Int32>(repeating: SBIR_FP_ONE)
+    let one = SIMD4<Int32>(repeating: SBIR_FP_ONE)
     let clamped = mag.replacing(with: one, where: mag .> one)
-    return SIMD8<Float>(clamped) * SBIR_FP_INV
-  case .evenOdd:
-    let u = wVec & SIMD8<Int32>(repeating: SBIR_FP_MOD2_MASK)
-    let comp = SIMD8<Int32>(repeating: SBIR_FP_TWO) &- u
+    return SIMD4<Float>(clamped) * SBIR_FP_INV
+  } else {
+    let u = wVec & SIMD4<Int32>(repeating: SBIR_FP_MOD2_MASK)
+    let comp = SIMD4<Int32>(repeating: SBIR_FP_TWO) &- u
     let folded = u.replacing(with: comp, where: comp .< u)
-    return SIMD8<Float>(folded) * SBIR_FP_INV
+    return SIMD4<Float>(folded) * SBIR_FP_INV
   }
 }
 
@@ -1603,56 +1666,44 @@ private func resolveScalarCoverage(_ w: Int32, fillRule: FillRule) -> Float {
   }
 }
 
-/// Blends 4 rows of an 8x4 micro-block in Planar Signed-Transmittance Front-to-Back (`ST-FTB`)
-/// format using pure `mul + add` (zero `fmaf@PLT` calls on baseline x86-64; LLVM auto-fuses to
-/// hardware FMA on ARM64 NEON & AVX2+FMA). Returns true if block sealed (`max(T) <= eps`).
+/// Blends 4 rows of a 4x4 micro-block in Planar Signed-Transmittance Front-to-Back (`ST-FTB`)
+/// format using native 128-bit `SIMD4<Float>` `mul + add` (zero `fmaf@PLT` calls on baseline x86-64;
+/// LLVM auto-fuses to hardware FMA on ARM64 NEON & AVX2+FMA). Returns true if sealed (`max(T) <= eps`).
 @inline(__always)
 private func blendBlockPlanarFTB(
   block: Int,
   rowCount: Int,
-  cov0: SIMD8<Float>,
-  cov1: SIMD8<Float>,
-  cov2: SIMD8<Float>,
-  cov3: SIMD8<Float>,
+  cov0: SIMD4<Float>,
+  cov1: SIMD4<Float>,
+  cov2: SIMD4<Float>,
+  cov3: SIMD4<Float>,
   meta: OpMeta,
   firstTouch: Bool,
-  planarAcc: UnsafeMutablePointer<SIMD8<Float>>
+  planarAcc: UnsafeMutablePointer<SIMD4<Float>>
 ) -> Bool {
   let base = planarAcc + block * 16
-  let sR = SIMD8<Float>(repeating: meta.sR)
-  let sG = SIMD8<Float>(repeating: meta.sG)
-  let sB = SIMD8<Float>(repeating: meta.sB)
-  let negSA = SIMD8<Float>(repeating: meta.negSA)
-  let ones = SIMD8<Float>(repeating: 1.0)
-  let sealEps = SIMD8<Float>(repeating: SBIR_TRANSMITTANCE_SEAL_EPS)
+  let sR = SIMD4<Float>(repeating: meta.sR)
+  let sG = SIMD4<Float>(repeating: meta.sG)
+  let sB = SIMD4<Float>(repeating: meta.sB)
+  let negSA = SIMD4<Float>(repeating: meta.negSA)
+  let ones = SIMD4<Float>(repeating: 1.0)
+  let sealEps = SIMD4<Float>(repeating: SBIR_TRANSMITTANCE_SEAL_EPS)
 
-  let covs: [4 of SIMD8<Float>] = [cov0, cov1, cov2, cov3]
-  var maxTVec = SIMD8<Float>.zero
+  let keep = firstTouch ? SIMD4<Float>.zero : ones
+  let covs: [4 of SIMD4<Float>] = [cov0, cov1, cov2, cov3]
+  var maxTVec = SIMD4<Float>.zero
 
-  if firstTouch {
-    for r in 0..<rowCount {
-      let c = covs[r]
-      let rp = base + r * 4
-      let t = ones + c * negSA
-      rp[0] = c * sR
-      rp[1] = c * sG
-      rp[2] = c * sB
-      rp[3] = t
-      maxTVec = maxTVec.replacing(with: t, where: t .> maxTVec)
-    }
-  } else {
-    for r in 0..<rowCount {
-      let c = covs[r]
-      let rp = base + r * 4
-      let curT = rp[3]
-      let w = curT * c
-      rp[0] += w * sR
-      rp[1] += w * sG
-      rp[2] += w * sB
-      let newT = curT + w * negSA
-      rp[3] = newT
-      maxTVec = maxTVec.replacing(with: newT, where: newT .> maxTVec)
-    }
+  for r in 0..<rowCount {
+    let c = covs[r]
+    let rp = base + r * 4
+    let curT = firstTouch ? ones : rp[3]
+    let w = curT * c
+    rp[0] = rp[0] * keep + w * sR
+    rp[1] = rp[1] * keep + w * sG
+    rp[2] = rp[2] * keep + w * sB
+    let newT = curT + w * negSA
+    rp[3] = newT
+    maxTVec = maxTVec.replacing(with: newT, where: newT .> maxTVec)
   }
 
   return all(maxTVec .<= sealEps)
@@ -1691,25 +1742,25 @@ private func writeDirectOpaqueRuns(
 }
 
 @inline(__always)
-private func quantizeChannel8(_ v: SIMD8<Float>) -> SIMD8<UInt32> {
-  let zero = SIMD8<Float>.zero
-  let max255 = SIMD8<Float>(repeating: 255.0)
-  let bias = SIMD8<Float>(repeating: 0x1p23)
+private func quantizeChannel4(_ v: SIMD4<Float>) -> SIMD4<UInt32> {
+  let zero = SIMD4<Float>.zero
+  let max255 = SIMD4<Float>(repeating: 255.0)
+  let bias = SIMD4<Float>(repeating: 0x1p23)
   let clamped =
     v
     .replacing(with: zero, where: v .< zero)
     .replacing(with: max255, where: v .> max255)
-  return unsafeBitCast(clamped + bias, to: SIMD8<UInt32>.self) & SIMD8<UInt32>(repeating: 0xFF)
+  return unsafeBitCast(clamped + bias, to: SIMD4<UInt32>.self) & SIMD4<UInt32>(repeating: 0xFF)
 }
 
 @inline(__always)
-private func packPlanar8(
-  r: SIMD8<Float>, g: SIMD8<Float>, b: SIMD8<Float>, a: SIMD8<Float>
-) -> SIMD8<UInt32> {
-  let qr = quantizeChannel8(r)
-  let qg = quantizeChannel8(g) &<< 8
-  let qb = quantizeChannel8(b) &<< 16
-  let qa = quantizeChannel8(a) &<< 24
+private func packPlanar4(
+  r: SIMD4<Float>, g: SIMD4<Float>, b: SIMD4<Float>, a: SIMD4<Float>
+) -> SIMD4<UInt32> {
+  let qr = quantizeChannel4(r)
+  let qg = quantizeChannel4(g) &<< 8
+  let qb = quantizeChannel4(b) &<< 16
+  let qa = quantizeChannel4(a) &<< 24
   return qr | qg | qb | qa
 }
 
@@ -1730,7 +1781,7 @@ private func executeWideTileFTB(
   let rowCount = min(SBIR_TILE_H, height - tileStartY)
   guard tileWidth > 0, rowCount > 0, let entriesPtr = entries.baseAddress else { return }
 
-  let blockCount = (tileWidth + SBIR_BLOCK_W - 1) >> 3
+  let blockCount = (tileWidth + SBIR_BLOCK_W - 1) >> SBIR_BLOCK_SHIFT
   let validBlocksMask: UInt64 =
     blockCount >= 64 ? UInt64.max : ((UInt64(1) &<< blockCount) &- 1)
 
@@ -1743,7 +1794,6 @@ private func executeWideTileFTB(
   let planarAcc = scratch.planarAcc
   let fTileStartX = Float(tileStartX)
   let fTileStartY = Float(tileStartY)
-  let covEps = SIMD8<Float>(repeating: 1.0 / 4096.0)
 
   var idx = entries.count - 1
   while idx >= 0 {
@@ -1781,7 +1831,7 @@ private func executeWideTileFTB(
           directWrittenMask |= directBlocks
         }
         var blendBlocks = visibleMask & ~directBlocks
-        let vOnes = SIMD8<Float>(repeating: 1.0)
+        let vOnes = SIMD4<Float>(repeating: 1.0)
         while blendBlocks != 0 {
           let b = blendBlocks.trailingZeroBitCount
           blendBlocks &= blendBlocks &- 1
@@ -1795,10 +1845,10 @@ private func executeWideTileFTB(
         break
       }
 
-      let v0 = SIMD8<Float>(repeating: cRow[0])
-      let v1 = SIMD8<Float>(repeating: cRow[1])
-      let v2 = SIMD8<Float>(repeating: cRow[2])
-      let v3 = SIMD8<Float>(repeating: cRow[3])
+      let v0 = SIMD4<Float>(repeating: cRow[0])
+      let v1 = SIMD4<Float>(repeating: cRow[1])
+      let v2 = SIMD4<Float>(repeating: cRow[2])
+      let v3 = SIMD4<Float>(repeating: cRow[3])
       var m = visibleMask
       while m != 0 {
         let b = m.trailingZeroBitCount
@@ -1806,13 +1856,12 @@ private func executeWideTileFTB(
         let bit = UInt64(1) &<< b
         let firstTouch = (touchedMask & bit) == 0
         touchedMask |= bit
-        if blendBlockPlanarFTB(
+        let sealed = blendBlockPlanarFTB(
           block: b, rowCount: rowCount,
           cov0: v0, cov1: v1, cov2: v2, cov3: v3,
           meta: meta, firstTouch: firstTouch, planarAcc: planarAcc
-        ) {
-          opaqueMask |= bit
-        }
+        )
+        opaqueMask |= sealed ? bit : 0
       }
       continue
     }
@@ -1824,7 +1873,6 @@ private func executeWideTileFTB(
 
     var wInit = entry.wLeft
     var impulseMask: UInt64 = 0
-    var guardDirty = false
 
     let workerPrims = meta.prims!
     let primRefsPtr = entry.primRefs!
@@ -1839,8 +1887,7 @@ private func executeWideTileFTB(
         lastVisEndX: lastVisEndX,
         rawD2Base: rawD2Base,
         wInit: &wInit,
-        impulseMask: &impulseMask,
-        guardDirty: &guardDirty
+        impulseMask: &impulseMask
       )
     }
 
@@ -1887,7 +1934,7 @@ private func executeWideTileFTB(
                 directWrittenMask |= directBlocks
               }
               var blendBlocks = visGap & ~directBlocks
-              let vOnes = SIMD8<Float>(repeating: 1.0)
+              let vOnes = SIMD4<Float>(repeating: 1.0)
               while blendBlocks != 0 {
                 let b = blendBlocks.trailingZeroBitCount
                 blendBlocks &= blendBlocks &- 1
@@ -1899,10 +1946,10 @@ private func executeWideTileFTB(
               }
               opaqueMask |= visGap
             } else if anyNonZero {
-              let v0 = SIMD8<Float>(repeating: cRow[0])
-              let v1 = SIMD8<Float>(repeating: cRow[1])
-              let v2 = SIMD8<Float>(repeating: cRow[2])
-              let v3 = SIMD8<Float>(repeating: cRow[3])
+              let v0 = SIMD4<Float>(repeating: cRow[0])
+              let v1 = SIMD4<Float>(repeating: cRow[1])
+              let v2 = SIMD4<Float>(repeating: cRow[2])
+              let v3 = SIMD4<Float>(repeating: cRow[3])
               var m = visGap
               while m != 0 {
                 let b = m.trailingZeroBitCount
@@ -1910,13 +1957,12 @@ private func executeWideTileFTB(
                 let bit = UInt64(1) &<< b
                 let firstTouch = (touchedMask & bit) == 0
                 touchedMask |= bit
-                if blendBlockPlanarFTB(
+                let sealed = blendBlockPlanarFTB(
                   block: b, rowCount: rowCount,
                   cov0: v0, cov1: v1, cov2: v2, cov3: v3,
                   meta: meta, firstTouch: firstTouch, planarAcc: planarAcc
-                ) {
-                  opaqueMask |= bit
-                }
+                )
+                opaqueMask |= sealed ? bit : 0
               }
             }
           }
@@ -1924,35 +1970,30 @@ private func executeWideTileFTB(
           continue
         }
 
-        let iota = SIMD8<Int32>(1, 2, 3, 4, 5, 6, 7, 8)
+        let isNonZero = meta.fillRule == .nonZero
+        let iota = SIMD4<Int32>(1, 2, 3, 4)
         for b in curBlock...gapEndBlock {
           let bit = UInt64(1) &<< b
           if (opaqueMask & bit) != 0 {
-            wCarry &+= SIMD4<Int32>(repeating: 8) &* deltaCarry
+            wCarry &+= SIMD4<Int32>(repeating: 4) &* deltaCarry
             continue
           }
-          var covs: [4 of SIMD8<Float>] = .init(repeating: .zero)
-          var covOr = SIMD8<Float>.zero
+          var covs: [4 of SIMD4<Float>] = .init(repeating: .zero)
           for r in 0..<rowCount {
             let d = deltaCarry[r]
             let w0 = wCarry[r]
-            let wVec = SIMD8<Int32>(repeating: w0) &+ iota &* SIMD8<Int32>(repeating: d)
-            wCarry[r] = w0 &+ 8 &* d
-            let c = resolveCoverage8(wVec, fillRule: meta.fillRule)
-            covs[r] = c
-            covOr = covOr.replacing(with: c, where: c .> covOr)
+            let wVec = SIMD4<Int32>(repeating: w0) &+ iota &* SIMD4<Int32>(repeating: d)
+            wCarry[r] = w0 &+ 4 &* d
+            covs[r] = resolveCoverage4(wVec, isNonZero: isNonZero)
           }
-          if any(covOr .> covEps) {
-            let firstTouch = (touchedMask & bit) == 0
-            touchedMask |= bit
-            if blendBlockPlanarFTB(
-              block: b, rowCount: rowCount,
-              cov0: covs[0], cov1: covs[1], cov2: covs[2], cov3: covs[3],
-              meta: meta, firstTouch: firstTouch, planarAcc: planarAcc
-            ) {
-              opaqueMask |= bit
-            }
-          }
+          let firstTouch = (touchedMask & bit) == 0
+          touchedMask |= bit
+          let sealed = blendBlockPlanarFTB(
+            block: b, rowCount: rowCount,
+            cov0: covs[0], cov1: covs[1], cov2: covs[2], cov3: covs[3],
+            meta: meta, firstTouch: firstTouch, planarAcc: planarAcc
+          )
+          opaqueMask |= sealed ? bit : 0
         }
         curBlock += gapBlocks
         continue
@@ -1968,40 +2009,35 @@ private func executeWideTileFTB(
           let d2 = d2Vecs[slot]
           d2Vecs[slot] = .zero
           var dc = deltaCarry[r]
-          let d = prefixSum8(d2, carry: &dc)
+          let d = prefixSum4(d2, carry: &dc)
           deltaCarry[r] = dc
           var wc = wCarry[r]
-          _ = prefixSum8(d, carry: &wc)
+          _ = prefixSum4(d, carry: &wc)
           wCarry[r] = wc
         }
       } else {
-        var covs: [4 of SIMD8<Float>] = .init(repeating: .zero)
-        var covOr = SIMD8<Float>.zero
+        let isNonZero = meta.fillRule == .nonZero
+        var covs: [4 of SIMD4<Float>] = .init(repeating: .zero)
         for r in 0..<rowCount {
           let slot = r * SBIR_ROW_VEC_STRIDE + b
           let d2 = d2Vecs[slot]
           d2Vecs[slot] = .zero
           var dc = deltaCarry[r]
-          let d = prefixSum8(d2, carry: &dc)
+          let d = prefixSum4(d2, carry: &dc)
           deltaCarry[r] = dc
           var wc = wCarry[r]
-          let w = prefixSum8(d, carry: &wc)
+          let w = prefixSum4(d, carry: &wc)
           wCarry[r] = wc
-          let c = resolveCoverage8(w, fillRule: meta.fillRule)
-          covs[r] = c
-          covOr = covOr.replacing(with: c, where: c .> covOr)
+          covs[r] = resolveCoverage4(w, isNonZero: isNonZero)
         }
-        if any(covOr .> covEps) {
-          let firstTouch = (touchedMask & bit) == 0
-          touchedMask |= bit
-          if blendBlockPlanarFTB(
-            block: b, rowCount: rowCount,
-            cov0: covs[0], cov1: covs[1], cov2: covs[2], cov3: covs[3],
-            meta: meta, firstTouch: firstTouch, planarAcc: planarAcc
-          ) {
-            opaqueMask |= bit
-          }
-        }
+        let firstTouch = (touchedMask & bit) == 0
+        touchedMask |= bit
+        let sealed = blendBlockPlanarFTB(
+          block: b, rowCount: rowCount,
+          cov0: covs[0], cov1: covs[1], cov2: covs[2], cov3: covs[3],
+          meta: meta, firstTouch: firstTouch, planarAcc: planarAcc
+        )
+        opaqueMask |= sealed ? bit : 0
       }
       curBlock += 1
     }
@@ -2016,7 +2052,7 @@ private func executeWideTileFTB(
         }
       }
     }
-    if guardDirty {
+    if lastVis == 63 {
       for r in 0..<rowCount {
         d2Vecs[r * SBIR_ROW_VEC_STRIDE + 64] = .zero
         d2Vecs[r * SBIR_ROW_VEC_STRIDE + 65] = .zero
@@ -2026,8 +2062,8 @@ private func executeWideTileFTB(
 
   // 5. Epilogue Flush
   var flushMask = touchedMask & ~directWrittenMask
-  let v255 = SIMD8<Float>(repeating: 255.0)
-  let vOnes = SIMD8<Float>(repeating: 1.0)
+  let v255 = SIMD4<Float>(repeating: 255.0)
+  let vOnes = SIMD4<Float>(repeating: 1.0)
 
   while flushMask != 0 {
     let b = flushMask.trailingZeroBitCount
@@ -2067,7 +2103,7 @@ private func executeWideTileFTB(
         }
       }
     #else
-      if validCols == 8 {
+      if validCols == 4 {
         for r in 0..<rowCount {
           let rp = base + r * 4
           var outR = rp[0]
@@ -2078,13 +2114,13 @@ private func executeWideTileFTB(
           let dstRaw = UnsafeMutableRawPointer(pixels + (tileStartY + r) * stride + startX)
 
           if !isSealed {
-            let dstPacked = dstRaw.loadUnaligned(as: SIMD8<UInt32>.self)
+            let dstPacked = dstRaw.loadUnaligned(as: SIMD4<UInt32>.self)
             if dstPacked != .zero {
-              let maskFF = SIMD8<UInt32>(repeating: 0xFF)
-              let dR = SIMD8<Float>(dstPacked & maskFF)
-              let dG = SIMD8<Float>((dstPacked &>> 8) & maskFF)
-              let dB = SIMD8<Float>((dstPacked &>> 16) & maskFF)
-              let dA = SIMD8<Float>((dstPacked &>> 24) & maskFF)
+              let maskFF = SIMD4<UInt32>(repeating: 0xFF)
+              let dR = SIMD4<Float>(dstPacked & maskFF)
+              let dG = SIMD4<Float>((dstPacked &>> 8) & maskFF)
+              let dB = SIMD4<Float>((dstPacked &>> 16) & maskFF)
+              let dA = SIMD4<Float>((dstPacked &>> 24) & maskFF)
               outR += accT * dR
               outG += accT * dG
               outB += accT * dB
@@ -2092,9 +2128,9 @@ private func executeWideTileFTB(
             }
           }
 
-          let packed8 = packPlanar8(r: outR, g: outG, b: outB, a: outA)
-          withUnsafeBytes(of: packed8) { src in
-            dstRaw.copyMemory(from: src.baseAddress!, byteCount: 32)
+          let packed4 = packPlanar4(r: outR, g: outG, b: outB, a: outA)
+          withUnsafeBytes(of: packed4) { src in
+            dstRaw.copyMemory(from: src.baseAddress!, byteCount: 16)
           }
         }
       } else {
@@ -2119,9 +2155,9 @@ private func executeWideTileFTB(
               }
             }
           }
-          let packed8 = packPlanar8(r: outR, g: outG, b: outB, a: outA)
+          let packed4 = packPlanar4(r: outR, g: outG, b: outB, a: outA)
           for k in 0..<validCols {
-            dstRow[k] = unsafeBitCast(packed8[k], to: SIMD4<UInt8>.self)
+            dstRow[k] = unsafeBitCast(packed4[k], to: SIMD4<UInt8>.self)
           }
         }
       }
