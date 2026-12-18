@@ -77,6 +77,8 @@ public enum FillAlgorithm: String, CaseIterable, Sendable {
   /// `BandedScanlineRenderer`: scanline over cached 16-row bands, rendered in parallel with
   /// a SIMD16 (one lane per row) winding accumulator.
   case bandedScanline = "banded-scanline"
+  /// `SBIRRenderer`: Sparse B-Spline Impulse Rasterization with Bitboard Front-to-Back Compositing.
+  case sbir = "sbir"
 
   public static let `default`: FillAlgorithm = .sparseStrip
 }

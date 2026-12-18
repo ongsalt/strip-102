@@ -40,6 +40,7 @@ private enum RasterizerBackend: ~Copyable {
   case scanline
   case sparseStrip(SparseStripCache)
   case bandedScanline(BandedScanlineRenderer)
+  case sbir(SBIRRenderer)
 
   mutating func rasterize(
     ops: Span<DrawOp>,
@@ -70,6 +71,10 @@ private enum RasterizerBackend: ~Copyable {
       self = .bandedScanline(renderer)
       renderer.rasterize(
         ops: ops, into: &pixels, width: width, height: height, stride: stride)
+    case .sbir(let renderer):
+      self = .sbir(renderer)
+      renderer.rasterize(
+        ops: ops, into: &pixels, width: width, height: height, stride: stride)
     }
   }
 }
@@ -89,6 +94,7 @@ public final class Renderer {
       case .scanline: .scanline
       case .sparseStrip: .sparseStrip(SparseStripCache(threads: threadCount))
       case .bandedScanline: .bandedScanline(BandedScanlineRenderer(threads: threadCount))
+      case .sbir: .sbir(SBIRRenderer(threads: threadCount))
       }
   }
 
