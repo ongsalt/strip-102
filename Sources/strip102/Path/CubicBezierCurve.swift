@@ -11,16 +11,6 @@ public struct CubicBezierCurve: Sendable, Equatable {
     self.end = end
   }
 
-  public func sample(_ t: Float) -> Point {
-    let a = start.lerp(to: control1, t)
-    let b = control1.lerp(to: control2, t)
-    let c = control2.lerp(to: end, t)
-
-    let d = a.lerp(to: b, t)
-    let e = b.lerp(to: c, t)
-    return d.lerp(to: e, t)
-  }
-
   public func split(at t: Float) -> (CubicBezierCurve, CubicBezierCurve) {
     let ab = start.lerp(to: control1, t)
     let bc = control1.lerp(to: control2, t)
@@ -50,6 +40,30 @@ public struct CubicBezierCurve: Sendable, Equatable {
     var points = [start]
     writeFlattened(tolerance: tolerance, into: &points)
     return points
+  }
+}
+
+extension CubicBezierCurve: Curve {
+  public func sample(_ t: Float) -> Point {
+    let a = start.lerp(to: control1, t)
+    let b = control1.lerp(to: control2, t)
+    let c = control2.lerp(to: end, t)
+
+    let d = a.lerp(to: b, t)
+    let e = b.lerp(to: c, t)
+    return d.lerp(to: e, t)
+  }
+
+  public func reversed() -> CubicBezierCurve {
+    CubicBezierCurve(start: end, control1: control2, control2: control1, end: start)
+  }
+
+  public func transformed(by transform: Affine) -> CubicBezierCurve {
+    CubicBezierCurve(
+      start: transform.apply(start),
+      control1: transform.apply(control1),
+      control2: transform.apply(control2),
+      end: transform.apply(end))
   }
 
   /// appends every point after `start`, so the caller can chain segments without duplicating joints

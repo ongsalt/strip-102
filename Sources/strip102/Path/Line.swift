@@ -8,10 +8,6 @@ public struct Line: Sendable, Equatable {
     self.end = end
   }
 
-  public func sample(_ t: Float) -> Point {
-    start.lerp(to: end, t)
-  }
-
   public func split(atY y: Float) -> (Line, Line)? {
     let (a, b) = (start, end)
     let dy = b.y - a.y
@@ -146,5 +142,23 @@ public struct Line: Sendable, Equatable {
     } else {
       Line(sample(t1), sample(t2))
     }
+  }
+}
+
+extension Line: Curve {
+  public func sample(_ t: Float) -> Point {
+    start.lerp(to: end, t)
+  }
+
+  public func reversed() -> Line {
+    Line(end, start)
+  }
+
+  public func transformed(by transform: Affine) -> Line {
+    Line(transform.apply(start), transform.apply(end))
+  }
+
+  public func writeFlattened(tolerance: Float, into output: inout [Point]) {
+    output.append(end)
   }
 }

@@ -30,6 +30,15 @@ public struct Arc: Sendable, Equatable {
       endAngle: endAngle.radians)
   }
 
+  /// polyline that stays within `tolerance` of the arc
+  public func flattenUniform(tolerance: Float) -> [Point] {
+    var points = [start]
+    writeFlattened(tolerance: tolerance, into: &points)
+    return points
+  }
+}
+
+extension Arc: Curve {
   public var start: Point { sample(0) }
   public var end: Point { sample(1) }
 
@@ -49,13 +58,6 @@ public struct Arc: Sendable, Equatable {
       yAxis: transform.applyVector(yAxis),
       startAngle: startAngle,
       endAngle: endAngle)
-  }
-
-  /// polyline that stays within `tolerance` of the arc
-  public func flattenUniform(tolerance: Float) -> [Point] {
-    var points = [start]
-    writeFlattened(tolerance: tolerance, into: &points)
-    return points
   }
 
   /// appends every point after `start`, so the caller can chain segments without duplicating joints

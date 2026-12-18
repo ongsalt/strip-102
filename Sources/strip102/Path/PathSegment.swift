@@ -1,7 +1,17 @@
 import Foundation
 
 // MARK: - Curves
-// MARK: - Line
+
+public protocol Curve: Sendable, Equatable {
+  var start: Point { get }
+  var end: Point { get }
+
+  func sample(_ t: Float) -> Point
+  func reversed() -> Self
+  func transformed(by transform: Affine) -> Self
+  /// appends every point after `start`, so the caller can chain segments without duplicating joints
+  func writeFlattened(tolerance: Float, into output: inout [Point])
+}
 
 /// a cusp keeps failing the flatness test even as the chord shrinks to nothing, so cap the recursion
 let maxSubdivisionDepth = 20
@@ -36,39 +46,19 @@ public enum PathSegment: Sendable, Equatable {
 
   public func reversed() -> PathSegment {
     switch self {
-    case .line(let line):
-      .line(Line(line.end, line.start))
-    case .quadratic(let curve):
-      .quadratic(
-        QuadraticBezierCurve(start: curve.end, control: curve.control, end: curve.start))
-    case .cubic(let curve):
-      .cubic(
-        CubicBezierCurve(
-          start: curve.end, control1: curve.control2, control2: curve.control1, end: curve.start))
-    case .arc(let arc):
-      .arc(arc.reversed())
+    case .line(let line): .line(line.reversed())
+    case .quadratic(let curve): .quadratic(curve.reversed())
+    case .cubic(let curve): .cubic(curve.reversed())
+    case .arc(let arc): .arc(arc.reversed())
     }
   }
 
   public func transformed(by transform: Affine) -> PathSegment {
     switch self {
-    case .line(let line):
-      .line(Line(transform.apply(line.start), transform.apply(line.end)))
-    case .quadratic(let curve):
-      .quadratic(
-        QuadraticBezierCurve(
-          start: transform.apply(curve.start),
-          control: transform.apply(curve.control),
-          end: transform.apply(curve.end)))
-    case .cubic(let curve):
-      .cubic(
-        CubicBezierCurve(
-          start: transform.apply(curve.start),
-          control1: transform.apply(curve.control1),
-          control2: transform.apply(curve.control2),
-          end: transform.apply(curve.end)))
-    case .arc(let arc):
-      .arc(arc.transformed(by: transform))
+    case .line(let line): .line(line.transformed(by: transform))
+    case .quadratic(let curve): .quadratic(curve.transformed(by: transform))
+    case .cubic(let curve): .cubic(curve.transformed(by: transform))
+    case .arc(let arc): .arc(arc.transformed(by: transform))
     }
   }
 

@@ -10,12 +10,6 @@ public struct QuadraticBezierCurve: Sendable, Equatable {
     self.end = end
   }
 
-  public func sample(_ t: Float) -> Point {
-    let a = start.lerp(to: control, t)
-    let b = control.lerp(to: end, t)
-    return a.lerp(to: b, t)
-  }
-
   /// de Casteljau split into two curves meeting at `sample(t)`
   public func split(at t: Float) -> (QuadraticBezierCurve, QuadraticBezierCurve) {
     let a = start.lerp(to: control, t)
@@ -48,6 +42,25 @@ public struct QuadraticBezierCurve: Sendable, Equatable {
     var points = [start]
     writeFlattened(tolerance: tolerance, into: &points)
     return points
+  }
+}
+
+extension QuadraticBezierCurve: Curve {
+  public func sample(_ t: Float) -> Point {
+    let a = start.lerp(to: control, t)
+    let b = control.lerp(to: end, t)
+    return a.lerp(to: b, t)
+  }
+
+  public func reversed() -> QuadraticBezierCurve {
+    QuadraticBezierCurve(start: end, control: control, end: start)
+  }
+
+  public func transformed(by transform: Affine) -> QuadraticBezierCurve {
+    QuadraticBezierCurve(
+      start: transform.apply(start),
+      control: transform.apply(control),
+      end: transform.apply(end))
   }
 
   /// appends every point after `start`, so the caller can chain segments without duplicating joints

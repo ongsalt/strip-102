@@ -20,6 +20,11 @@ extension Path {
     self.init(operations: [])
   }
 
+  public init(_ callback: (inout Self) -> Void) {
+    self.init()
+    callback(&self)
+  }
+
   public mutating func move(to point: Point) {
     operations.append(.move(to: point))
   }
@@ -78,7 +83,7 @@ public struct SubPath: Sendable, Equatable {
   }
 
   /// twice the signed area; sign tells whether the subpath winds clockwise or counter-clockwise
-  public var shoelace: Float {
+  var shoelace: Float {
     var area: Float = 0
 
     for segment in segments {
