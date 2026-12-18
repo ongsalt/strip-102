@@ -10,6 +10,22 @@ public enum ExtendMode: UInt8, Sendable, Equatable, Hashable, BitwiseCopyable {
   case reflect
   /// Sample as transparent outside the bounds (avoids edge smearing on unclipped images).
   case transparent
+
+  /// Maps a normalized ramp parameter `t` into `0...1`, or returns `nil` for `.transparent` out of bounds.
+  @inline(__always)
+  public func apply(_ t: Float) -> Float? {
+    switch self {
+    case .pad:
+      return t.clamped(from: 0, to: 1)
+    case .repeat:
+      return t - t.rounded(.down)
+    case .reflect:
+      let p = t - 2.0 * (t * 0.5).rounded(.down)
+      return p <= 1.0 ? p : (2.0 - p)
+    case .transparent:
+      return (t >= 0.0 && t <= 1.0) ? t : nil
+    }
+  }
 }
 
 /// Hue interpolation direction for polar color spaces such as `.oklch`.
@@ -346,6 +362,57 @@ public struct Gradient: Sendable, Equatable {
     var copy = self
     copy.alpha *= alpha
     return copy
+  }
+
+  /// Evaluates the gradient ramp at `rawT` (applying `extend`, `interpolationSpace`,
+  /// `hueDirection`, and `alpha`) and returns the color in `outputSpace`.
+  public func sample(at rawT: Float, outputSpace: ColorSpace = .srgb) -> Color {
+    guard !stops.isEmpty else {
+      return Color(outputSpace, red: 0, green: 0, blue: 0, alpha: 0)
+    }
+    guard let t = extend.apply(rawT) else {
+      return Color(outputSpace, red: 0, green: 0, blue: 0, alpha: 0)
+    }
+
+    let first = stops[0]
+    let last = stops[stops.count - 1]
+    let base: Color
+    if stops.count == 1 || t <= first.offset {
+      base = first.color.converted(to: outputSpace)
+    } else if t >= last.offset {
+      base = last.color.converted(to: outputSpace)
+    } else {
+      var idx = 0
+      while idx + 1 < stops.count && stops[idx + 1].offset < t {
+        idx += 1
+      }
+      let s0 = stops[idx]
+      let s1 = stops[idx + 1]
+      let span = s1.offset - s0.offset
+      if span <= 1e-7 {
+        base = s1.color.converted(to: outputSpace)
+      } else {
+        let localT = ((t - s0.offset) / span).clamped(from: 0, to: 1)
+        base = interpolationSpace.interpolate(
+          s0.color, s1.color, t: localT, hueDirection: hueDirection, outputSpace: outputSpace)
+      }
+    }
+
+    return alpha >= 1.0 ? base : base.with(alpha: base.alpha * alpha)
+  }
+
+  /// Pre-bakes the 1D gradient ramp into a premultiplied `PixelF` lookup table (gamut-mapped to `outputSpace`).
+  public func bakeLUT(count: Int = 256, outputSpace: ColorSpace = .srgb) -> [PixelF] {
+    precondition(count >= 2, "LUT count must be at least 2")
+    let inv = 1.0 / Float(count - 1)
+    var lut: [PixelF] = []
+    lut.reserveCapacity(count)
+    for i in 0..<count {
+      let t = Float(i) * inv
+      let c = sample(at: t, outputSpace: outputSpace).gamutMapped(to: outputSpace)
+      lut.append(c.pixel)
+    }
+    return lut
   }
 }
 

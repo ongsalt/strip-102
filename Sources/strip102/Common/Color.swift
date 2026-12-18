@@ -1,6 +1,3 @@
-import Foundation
-
-// store
 public struct Color: Sendable, Equatable, BitwiseCopyable {
   public var red: Float
   public var green: Float
@@ -9,7 +6,7 @@ public struct Color: Sendable, Equatable, BitwiseCopyable {
   public var colorSpace: ColorSpace
 
   public init(
-    _ colorSpace: ColorSpace = .displayP3, red: Float, green: Float, blue: Float, alpha: Float = 1.0,
+    _ colorSpace: ColorSpace = .displayP3, red: Float, green: Float, blue: Float, alpha: Float = 1.0
   ) {
     self.red = red
     self.green = green
@@ -18,19 +15,72 @@ public struct Color: Sendable, Equatable, BitwiseCopyable {
     self.colorSpace = colorSpace
   }
 
-  public init(hex rgb: UInt32, alpha: Float = 1.0) {
+  public init(
+    _ colorSpace: any ColorSpaceProtocol.Type,
+    red: Float,
+    green: Float,
+    blue: Float,
+    alpha: Float = 1.0
+  ) {
+    self.init(ColorSpace(colorSpace), red: red, green: green, blue: blue, alpha: alpha)
+  }
+
+  public init(hex rgb: UInt32, alpha: Float = 1.0, colorSpace: ColorSpace = .srgb) {
     let r = Float((rgb >> 16) & 0xFF) / 255.0
     let g = Float((rgb >> 8) & 0xFF) / 255.0
     let b = Float((rgb >> 0) & 0xFF) / 255.0
-    self = Color(.srgb, red: r, green: g, blue: b, alpha: 1.0)
+    self = Color(colorSpace, red: r, green: g, blue: b, alpha: alpha)
   }
 
-  // public static func oklch(lightness: Float, chroma: Float, hue: Float) -> Self {
-
-  // }
+  @inline(__always)
+  public var rgb: SIMD3<Float> {
+    SIMD3(red, green, blue)
+  }
 
   var values: (Float, Float, Float, Float) {
     (red, green, blue, alpha)
+  }
+
+  /// True when all three RGB channels lie within `0...1` for `colorSpace`.
+  public var isInGamut: Bool {
+    red >= 0 && red <= 1 && green >= 0 && green <= 1 && blue >= 0 && blue <= 1
+  }
+
+  /// Simple channel clamp into `0...1` (and alpha into `0...1`).
+  public func clamped() -> Color {
+    Color(
+      colorSpace,
+      red: red.clamped(from: 0, to: 1),
+      green: green.clamped(from: 0, to: 1),
+      blue: blue.clamped(from: 0, to: 1),
+      alpha: alpha.clamped(from: 0, to: 1))
+  }
+
+  /// Converts this color to CIE XYZ (D65).
+  public func toXYZ() -> SIMD3<Float> {
+    colorSpace.toXYZ(rgb)
+  }
+
+  /// Exact (unclamped) conversion to `destination`. Extended out-of-gamut values are preserved.
+  public func converted(to destination: ColorSpace) -> Color {
+    if colorSpace == destination { return self }
+    let out = colorSpace.convert(rgb, to: destination)
+    return Color(destination, red: out.x, green: out.y, blue: out.z, alpha: alpha)
+  }
+
+  /// Exact (unclamped) conversion to a `ColorSpaceProtocol` metatype (e.g. `SRGB.self`).
+  public func converted(to destination: any ColorSpaceProtocol.Type) -> Color {
+    converted(to: ColorSpace(destination))
+  }
+
+  /// Linear-light version of this color (with `colorSpace` updated to `colorSpace.linearSpace`).
+  public var linearized: Color {
+    converted(to: colorSpace.linearSpace)
+  }
+
+  /// Gamma-encoded version of this color (with `colorSpace` updated to `colorSpace.encodedSpace`).
+  public var encoded: Color {
+    converted(to: colorSpace.encodedSpace)
   }
 
   var premultiplied: Color {
@@ -39,39 +89,9 @@ public struct Color: Sendable, Equatable, BitwiseCopyable {
       red: red * alpha,
       green: green * alpha,
       blue: blue * alpha,
-      alpha: alpha,
+      alpha: alpha
     )
   }
-
-  // this should depends on working space, probably the same as what swapchain tell us
-  var linearized: Color {
-    func apply(_ x: Float) -> Float {
-      if x <= 0.04045 {
-        x / 12.92
-      } else {
-        pow((x + 0.055) / 1.055, 2.4)
-      }
-    }
-    return Color(
-      colorSpace,
-      red: apply(red),
-      green: apply(green),
-      blue: apply(blue),
-      alpha: alpha,
-    )
-  }
-}
-
-public enum ColorSpace: Sendable, BitwiseCopyable {
-  case srgb
-  case displayP3
-}
-
-public enum ColorInterpolatingSpace: UInt32, Sendable, Equatable, Hashable, BitwiseCopyable {
-  case srgb = 0
-  case displayP3 = 1
-  case oklch = 2
-  case oklab = 3
 }
 
 extension Color {
