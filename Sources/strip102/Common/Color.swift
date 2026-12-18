@@ -67,7 +67,7 @@ public enum ColorSpace: Sendable, BitwiseCopyable {
   case displayP3
 }
 
-public enum ColorInterpolatingSpace: UInt32, Sendable {
+public enum ColorInterpolatingSpace: UInt32, Sendable, Equatable, Hashable, BitwiseCopyable {
   case srgb = 0
   case displayP3 = 1
   case oklch = 2
