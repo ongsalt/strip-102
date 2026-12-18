@@ -60,18 +60,165 @@ extension Path {
     SubPathSequence(operations: operations, transform: transform)
   }
 
+  /// Streams transformed, flattened line segments directly into `output` without allocating
+  /// intermediate `SubPath` or `[Point]` buffers.
+  public func writeLines(
+    transform: Affine = .identity,
+    tolerance: Float = defaultFlattenTolerance,
+    into output: inout some Writer<Line> & ~Copyable
+  ) {
+    let ops = operations.span
+    var currentPoint: Point = .zero
+    var subPathStart: Point = .zero
+    var hasSubPath = false
+    var subPathHasSegments = false
+    var transformedStart: Point = .zero
+    var transformedCurrent: Point = .zero
+
+    for i in ops.indices {
+      switch ops[unchecked: i] {
+      case .move(let point):
+        if subPathHasSegments {
+          if currentPoint != subPathStart {
+            output.append(Line(transformedCurrent, transformedStart))
+          }
+          subPathHasSegments = false
+        }
+        currentPoint = point
+        subPathStart = point
+        transformedStart = transform.apply(point)
+        transformedCurrent = transformedStart
+        hasSubPath = true
+        continue
+
+      case .line(let point):
+        if !hasSubPath {
+          subPathStart = currentPoint
+          transformedStart = transform.apply(currentPoint)
+          transformedCurrent = transformedStart
+          hasSubPath = true
+        }
+        let nextT = transform.apply(point)
+        output.append(Line(transformedCurrent, nextT))
+        currentPoint = point
+        transformedCurrent = nextT
+        subPathHasSegments = true
+
+      case .quad(let point, let control):
+        if !hasSubPath {
+          subPathStart = currentPoint
+          transformedStart = transform.apply(currentPoint)
+          transformedCurrent = transformedStart
+          hasSubPath = true
+        }
+        let nextT = transform.apply(point)
+        let curve = QuadraticBezierCurve(
+          start: transformedCurrent,
+          control: transform.apply(control),
+          end: nextT)
+        transformedCurrent = flattenSegmentToLines(
+          curve, from: transformedCurrent, tolerance: tolerance, into: &output)
+        currentPoint = point
+        subPathHasSegments = true
+
+      case .cubic(let point, let control1, let control2):
+        if !hasSubPath {
+          subPathStart = currentPoint
+          transformedStart = transform.apply(currentPoint)
+          transformedCurrent = transformedStart
+          hasSubPath = true
+        }
+        let nextT = transform.apply(point)
+        let curve = CubicBezierCurve(
+          start: transformedCurrent,
+          control1: transform.apply(control1),
+          control2: transform.apply(control2),
+          end: nextT)
+        transformedCurrent = flattenSegmentToLines(
+          curve, from: transformedCurrent, tolerance: tolerance, into: &output)
+        currentPoint = point
+        subPathHasSegments = true
+
+      case .arc(let arc):
+        let arcStart = arc.start
+        if !hasSubPath {
+          subPathStart = arcStart
+          currentPoint = arcStart
+          transformedStart = transform.apply(arcStart)
+          transformedCurrent = transformedStart
+          hasSubPath = true
+        } else if currentPoint != arcStart {
+          let arcStartT = transform.apply(arcStart)
+          output.append(Line(transformedCurrent, arcStartT))
+          transformedCurrent = arcStartT
+        }
+        let tArc = arc.transformed(by: transform)
+        transformedCurrent = flattenSegmentToLines(
+          tArc, from: transformedCurrent, tolerance: tolerance, into: &output)
+        currentPoint = arc.end
+        subPathHasSegments = true
+
+      case .close:
+        if subPathHasSegments {
+          if currentPoint != subPathStart {
+            output.append(Line(transformedCurrent, transformedStart))
+          }
+          subPathHasSegments = false
+        }
+        currentPoint = subPathStart
+        transformedCurrent = transformedStart
+        continue
+      }
+
+      if subPathHasSegments && currentPoint == subPathStart {
+        subPathHasSegments = false
+      }
+    }
+
+    if subPathHasSegments && currentPoint != subPathStart {
+      output.append(Line(transformedCurrent, transformedStart))
+    }
+  }
+
   public func breakIntoLines(
     transform: Affine = .identity,
     tolerance: Float = defaultFlattenTolerance
   ) -> [Line] {
     var out: [Line] = []
     out.reserveCapacity(256)
-
-    for subPath in subPaths(transform: transform) {
-      subPath.writeLines(tolerance: tolerance, into: &out)
-    }
-
+    writeLines(transform: transform, tolerance: tolerance, into: &out)
     return out
+  }
+}
+
+private struct LineChainingWriter<Target: Writer<Line> & ~Copyable>: ~Copyable, Writer {
+  var prev: Point
+  private let target: UnsafeMutablePointer<Target>
+
+  @inline(__always)
+  init(prev: Point, target: UnsafeMutablePointer<Target>) {
+    self.prev = prev
+    self.target = target
+  }
+
+  @inline(__always)
+  mutating func append(_ point: Point) {
+    target.pointee.append(Line(prev, point))
+    prev = point
+  }
+}
+
+@inline(__always)
+private func flattenSegmentToLines<C: Curve, W: Writer<Line> & ~Copyable>(
+  _ curve: C,
+  from start: Point,
+  tolerance: Float,
+  into output: inout W
+) -> Point {
+  withUnsafeMutablePointer(to: &output) { ptr in
+    var chain = LineChainingWriter(prev: start, target: ptr)
+    curve.flatten(into: &chain, tolerance: tolerance)
+    return chain.prev
   }
 }
 
@@ -104,15 +251,16 @@ public struct SubPath: Sendable, Equatable {
     return copy
   }
 
-  // TODO: stop doing recursive subdivision
-  public func writeLines(tolerance: Float = defaultFlattenTolerance, into output: inout [Line]) {
+  public func writeLines(
+    tolerance: Float = defaultFlattenTolerance,
+    into output: inout some Writer<Line> & ~Copyable
+  ) {
     guard let first = segments.first else { return }
-    var points = [first.start]
-    for segment in segments {
-      segment.flatten(into: &points, tolerance: tolerance)
-    }
-    for i in 1..<points.count {
-      output.append(Line(points[i - 1], points[i]))
+    withUnsafeMutablePointer(to: &output) { ptr in
+      var chain = LineChainingWriter(prev: first.start, target: ptr)
+      for segment in segments {
+        segment.flatten(into: &chain, tolerance: tolerance)
+      }
     }
   }
 

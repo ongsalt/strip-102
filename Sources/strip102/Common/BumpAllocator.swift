@@ -1,3 +1,16 @@
+// MARK: - Writer
+
+/// Append-only sink for streaming output into either a standard `Array`, a `BumpArray`, or any
+/// custom `~Copyable` buffer without allocating intermediate storage.
+public protocol Writer<Element>: ~Copyable {
+  associatedtype Element
+  mutating func append(_ value: Element)
+}
+
+extension Array: Writer {}
+
+extension UniqueArray: Writer where Element: Copyable {}
+
 /// Chunked, pointer-stable bump allocator for trivial (`BitwiseCopyable`) frame and scratch data.
 ///
 /// Memory is handed out sequentially from geometrically growing 64-byte-aligned chunks:
@@ -229,6 +242,19 @@ struct BumpAllocator: ~Copyable, @unchecked Sendable {
       buf.initialize(repeating: value)
     }
     return buf
+  }
+
+  /// Allocates a `BumpArray` backed by this allocator, fills it through a scoped `Writer`, and
+  /// returns the finished array.
+  @inline(__always)
+  mutating func buildArray<Element: BitwiseCopyable, E: Error>(
+    _ type: Element.Type = Element.self,
+    capacity: Int = 0,
+    _ body: (inout BumpArrayWriter<Element>) throws(E) -> Void
+  ) throws(E) -> BumpArray<Element> {
+    var array = BumpArray<Element>(capacity: capacity, in: &self)
+    try array.withWriter(in: &self, body)
+    return array
   }
 
   // MARK: - Scoped Rewind & Frame Reset
@@ -494,6 +520,20 @@ struct BumpArray<Element: BitwiseCopyable>: BitwiseCopyable {
     count = 0
   }
 
+  /// Borrows `arena` for the duration of `body` so `self` can be passed to any API accepting
+  /// `inout some Writer<Element> & ~Copyable`.
+  @inline(__always)
+  mutating func withWriter<R, E: Error>(
+    in arena: inout BumpAllocator,
+    _ body: (inout BumpArrayWriter<Element>) throws(E) -> R
+  ) throws(E) -> R {
+    try withUnsafeMutablePointer(to: &arena) { arenaPtr throws(E) in
+      var writer = BumpArrayWriter(array: self, arena: arenaPtr)
+      defer { self = writer.array }
+      return try body(&writer)
+    }
+  }
+
   /// Sorts elements in place.
   @inline(__always)
   mutating func sort(by areInIncreasingOrder: (Element, Element) throws -> Bool) rethrows {
@@ -535,5 +575,22 @@ struct BumpArray<Element: BitwiseCopyable>: BitwiseCopyable {
     }
     base = newBuf.baseAddress
     capacity = newCap
+  }
+}
+
+/// Scoped `Writer` adapter pairing a `BumpArray` with its backing `BumpAllocator`.
+struct BumpArrayWriter<Element: BitwiseCopyable>: ~Copyable, Writer {
+  fileprivate var array: BumpArray<Element>
+  private let arena: UnsafeMutablePointer<BumpAllocator>
+
+  @inline(__always)
+  fileprivate init(array: BumpArray<Element>, arena: UnsafeMutablePointer<BumpAllocator>) {
+    self.array = array
+    self.arena = arena
+  }
+
+  @inline(__always)
+  mutating func append(_ value: Element) {
+    array.append(value, in: &arena.pointee)
   }
 }

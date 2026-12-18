@@ -1,7 +1,7 @@
 import Foundation
 
 // store
-public struct Color: Sendable, Equatable {
+public struct Color: Sendable, Equatable, BitwiseCopyable {
   public var red: Float
   public var green: Float
   public var blue: Float
@@ -62,7 +62,7 @@ public struct Color: Sendable, Equatable {
   }
 }
 
-public enum ColorSpace: Sendable {
+public enum ColorSpace: Sendable, BitwiseCopyable {
   case srgb
   case displayP3
 }

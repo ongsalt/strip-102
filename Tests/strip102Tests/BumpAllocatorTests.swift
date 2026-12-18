@@ -337,3 +337,73 @@ private struct EmptyTrivial: BitwiseCopyable, Equatable {}
     #expect(arenas[t].allocatedBytes == 0)
   }
 }
+
+@Test func writerWorksWithArrayUniqueArrayAndBumpArray() {
+  let path = Path { p in
+    p.move(to: Point(10, 20))
+    p.line(to: Point(80, 25))
+    p.quad(to: Point(120, 90), control: Point(110, 40))
+    p.cubic(
+      to: Point(30, 110),
+      control1: Point(100, 130),
+      control2: Point(50, 140))
+    p.arc(center: Point(40, 60), radius: 25, startAngle: .radians(0), endAngle: .pi(1.5))
+    p.close()
+
+    // Second subpath without explicit close
+    p.move(to: Point(200, 10))
+    p.line(to: Point(240, 10))
+    p.line(to: Point(220, 50))
+  }
+  let transform = Affine.identity.translated(x: 5, y: -3).scaled(x: 1.5, y: 1.5)
+
+  // 1. Path.writeLines into Array, UniqueArray, and BumpArray should match bit-for-bit
+  let expected = path.breakIntoLines(transform: transform, tolerance: 0.1)
+  #expect(!expected.isEmpty)
+
+  var uniqueLines = UniqueArray<Line>(capacity: 64)
+  path.writeLines(transform: transform, tolerance: 0.1, into: &uniqueLines)
+  #expect(uniqueLines.count == expected.count)
+  for i in 0..<expected.count {
+    #expect(uniqueLines[i] == expected[i])
+  }
+
+  var arena = BumpAllocator(initialChunkBytes: 512, maxChunkBytes: 4096)
+  let bumpLines = arena.buildArray(Line.self, capacity: 32) { writer in
+    path.writeLines(transform: transform, tolerance: 0.1, into: &writer)
+  }
+  #expect(bumpLines.count == expected.count)
+  for i in 0..<expected.count {
+    #expect(bumpLines[i] == expected[i])
+  }
+
+  // 2. SubPath.writeLines into Array vs BumpArray
+  var subArrayLines: [Line] = []
+  var subBumpLines = BumpArray<Line>(capacity: 16, in: &arena)
+  for sub in path.subPaths(transform: transform) {
+    sub.writeLines(tolerance: 0.1, into: &subArrayLines)
+    subBumpLines.withWriter(in: &arena) { writer in
+      sub.writeLines(tolerance: 0.1, into: &writer)
+    }
+  }
+  #expect(subArrayLines == expected)
+  #expect(subBumpLines.count == expected.count)
+  for i in 0..<expected.count {
+    #expect(subBumpLines[i] == expected[i])
+  }
+
+  // 3. Curve.flatten into Array vs BumpArray
+  let cubic = CubicBezierCurve(
+    start: Point(0, 0), control1: Point(20, 80), control2: Point(60, -20), end: Point(100, 50))
+  var arrayPts: [Point] = [cubic.start]
+  cubic.flatten(into: &arrayPts, tolerance: 0.1)
+
+  let bumpPts = arena.buildArray(Point.self, capacity: 16) { writer in
+    writer.append(cubic.start)
+    cubic.flatten(into: &writer, tolerance: 0.1)
+  }
+  #expect(bumpPts.count == arrayPts.count)
+  for i in 0..<arrayPts.count {
+    #expect(bumpPts[i] == arrayPts[i])
+  }
+}

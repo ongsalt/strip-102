@@ -10,7 +10,7 @@ public protocol Curve: Sendable, Equatable {
   func reversed() -> Self
   func transformed(by transform: Affine) -> Self
   /// appends every point after `start`, so the caller can chain segments without duplicating joints
-  func flatten(into output: inout [Point], tolerance: Float)
+  func flatten(into output: inout some Writer<Point> & ~Copyable, tolerance: Float)
 }
 
 /// a cusp keeps failing the flatness test even as the chord shrinks to nothing, so cap the recursion
@@ -73,7 +73,7 @@ extension PathSegment: Curve {
     }
   }
 
-  public func flatten(into output: inout [Point], tolerance: Float) {
+  public func flatten(into output: inout some Writer<Point> & ~Copyable, tolerance: Float) {
     switch self {
     case .line(let line): line.flatten(into: &output, tolerance: tolerance)
     case .quadratic(let curve): curve.flatten(into: &output, tolerance: tolerance)

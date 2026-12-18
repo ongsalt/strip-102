@@ -1,5 +1,5 @@
 
-public struct Line: Sendable, Equatable {
+public struct Line: Sendable, Equatable, BitwiseCopyable {
   public var start: Point
   public var end: Point
 
@@ -158,7 +158,7 @@ extension Line: Curve {
     Line(transform.apply(start), transform.apply(end))
   }
 
-  public func flatten(into output: inout [Point], tolerance: Float) {
+  public func flatten(into output: inout some Writer<Point> & ~Copyable, tolerance: Float) {
     output.append(end)
   }
 }

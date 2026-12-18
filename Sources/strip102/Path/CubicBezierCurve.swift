@@ -67,19 +67,23 @@ extension CubicBezierCurve: Curve {
   }
 
   /// appends every point after `start`, so the caller can chain segments without duplicating joints
-  public func flatten(into output: inout [Point], tolerance: Float) {
-    func walk(_ curve: CubicBezierCurve, _ depth: Int) {
+  public func flatten(into output: inout some Writer<Point> & ~Copyable, tolerance: Float) {
+    func walk(
+      _ curve: CubicBezierCurve,
+      _ depth: Int,
+      into output: inout some Writer<Point> & ~Copyable
+    ) {
       if curve.isFlat(tolerance: tolerance) || depth >= maxSubdivisionDepth {
         output.append(curve.end)
         return
       }
 
       let (left, right) = curve.split(at: 0.5)
-      walk(left, depth + 1)
-      walk(right, depth + 1)
+      walk(left, depth + 1, into: &output)
+      walk(right, depth + 1, into: &output)
     }
 
-    walk(self, 0)
+    walk(self, 0, into: &output)
   }
 }
 
