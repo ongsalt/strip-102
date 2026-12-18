@@ -62,10 +62,11 @@ struct Demo: ParsableCommand {
         // path.line(to: Point(4, 4) + offset)
         // path.line(to: Point(0, 4) + offset)
 
-        var canvas = Canvas(width: 1000, height: 1000, fillAlgorithm: algorithm, threads: threads)
-        canvas.draw(path, color: .blue)
-        canvas.flush()
-        try canvas.save(to: "idk.png")
+        var surface = Surface(width: 1000, height: 1000)
+        var canvas = Canvas(fillAlgorithm: algorithm, threads: threads)
+        canvas.fill(path, color: .blue)
+        canvas.render(into: &surface)
+        try surface.save(to: "idk.png")
     }
 }
 
@@ -77,13 +78,13 @@ func importSvg(
     let start = clock.now
 
     let svg = try SVG(contentsOfFile: filename, verbose: true)
-    var canvas = svg.rasterize(scale: scale, algorithm: algorithm, threads: threads)
+    let surface = svg.rasterize(scale: scale, algorithm: algorithm, threads: threads)
 
     let pngPath =
         output
         ?? URL(fileURLWithPath: filename).deletingPathExtension().appendingPathExtension("png").path
 
-    try canvas.save(to: pngPath)
+    try surface.save(to: pngPath)
 
     print("importSvg(\(filename)) took \(clock.now - start)")
 }

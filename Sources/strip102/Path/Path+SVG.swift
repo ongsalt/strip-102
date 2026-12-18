@@ -21,25 +21,26 @@ public struct SVG: Sendable {
     self.shapes = svgDrawList(image, verbose: verbose)
   }
 
-  /// Rasterizes this SVG, returning the canvas holding the rendered pixels. The canvas
+  /// Rasterizes this SVG, returning the surface holding the rendered pixels. The surface
   /// frees them when it goes out of scope.
   public func rasterize(
     scale: Float = 1.0,
     algorithm: FillAlgorithm = .default,
     threads: Int? = nil
-  ) -> Canvas {
+  ) -> Surface {
     let width = Int((self.width * scale).rounded(.up))
     let height = Int((self.height * scale).rounded(.up))
 
-    var canvas = Canvas(width: width, height: height, fillAlgorithm: algorithm, threads: threads)
+    var surface = Surface(width: width, height: height)
+    var canvas = Canvas(fillAlgorithm: algorithm, threads: threads)
     canvas.scale(x: scale, y: scale)
 
     for (path, color) in shapes {
-      canvas.draw(path, color: color)
+      canvas.fill(path, color: color)
     }
-    canvas.flush()
+    canvas.render(into: &surface)
 
-    return canvas
+    return surface
   }
 }
 

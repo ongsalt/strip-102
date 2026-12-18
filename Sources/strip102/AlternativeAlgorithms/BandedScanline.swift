@@ -121,11 +121,12 @@ final class BandedScanlineRenderer: @unchecked Sendable {
     scratchWidth = width
   }
 
-  func push(
+  func rasterize(
     ops: Span<DrawOp>,
-    pixels: inout MutableSpan<Pixel>,
+    into pixels: inout MutableSpan<Pixel>,
     width: Int,
-    height: Int
+    height: Int,
+    stride: Int
   ) {
     guard width > 0, height > 0, ops.count > 0 else { return }
     ensureScratch(width: width)
@@ -189,7 +190,7 @@ final class BandedScanlineRenderer: @unchecked Sendable {
 
           resolve(
             fill: fill, coverage: coverage, from: dirtyStart, to: dirtyEnd,
-            bandTop: bandTop, rowCount: rowCount, width: width,
+            bandTop: bandTop, rowCount: rowCount, stride: stride,
             source: jobs[j].source, fillRule: jobs[j].fillRule, background: background,
             pixels: pixels)
 
@@ -202,6 +203,8 @@ final class BandedScanlineRenderer: @unchecked Sendable {
     }
   }
 }
+
+extension BandedScanlineRenderer: Rasterizer {}
 
 /// Trapezoid coverage for one op's lines within one band, scattered into the column-major
 /// accumulator: row `y` lands in lane `y - bandTop`.
@@ -288,7 +291,7 @@ private func resolve(
   to dirtyEnd: Int,
   bandTop: Int,
   rowCount: Int,
-  width: Int,
+  stride: Int,
   source: PixelF,
   fillRule: FillRule,
   background: Band,
@@ -321,7 +324,7 @@ private func resolve(
     let count = end - runStart + 1
     for lane in 0..<rowCount {
       // bandTop + lane < height and the run stays inside dirtyStart...dirtyEnd < width
-      let start = (bandTop + lane) * width + runStart
+      let start = (bandTop + lane) * stride + runStart
       UnsafeMutableBufferPointer(start: pixels + start, count: count)
         .update(repeating: solidPixel)
     }
@@ -355,7 +358,7 @@ private func resolve(
 
     for lane in 0..<rowCount where covered[lane] {
       // bandTop + lane < height and x < width, so this is inside the image
-      blend(source, &pixels[(bandTop + lane) * width + x], opacity[lane])
+      blend(source, &pixels[(bandTop + lane) * stride + x], opacity[lane])
     }
   }
 

@@ -203,7 +203,8 @@ func drawWideTile(
   ops: Span<WideTileDrawOp>,
   pixels: UnsafeMutablePointer<Pixel>,  // row major tho
   width: Int,
-  height: Int
+  height: Int,
+  stride: Int
 ) {
   let tileStartX = x * WIDE_TILE_WIDTH
   let tileStartY = y * TILE_SIZE
@@ -222,13 +223,13 @@ func drawWideTile(
       if color.alpha == 1.0 {
         let solidPixel = pack(source)
         for row in 0..<rowCount {
-          let rowStart = (tileStartY + row) * width
+          let rowStart = (tileStartY + row) * stride
           UnsafeMutableBufferPointer(start: pixels + rowStart + startX, count: endX - startX)
             .update(repeating: solidPixel)
         }
       } else {
         for row in 0..<rowCount {
-          let rowStart = (tileStartY + row) * width
+          let rowStart = (tileStartY + row) * stride
           for px in startX..<endX {
             blend(source, &pixels[rowStart + px], 1.0)
           }
@@ -249,7 +250,7 @@ func drawWideTile(
         for row in 0..<rowCount {
           // TODO: fill rule, this is nonzero
           let opacity = min(abs(coverage[columnStart + row]), 1.0)
-          blend(source, &pixels[(tileStartY + row) * width + startX + column], opacity)
+          blend(source, &pixels[(tileStartY + row) * stride + startX + column], opacity)
         }
       }
     }

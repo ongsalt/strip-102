@@ -77,11 +77,12 @@ final class SparseStripRenderer {
     workers = (0..<coreCount).map { _ in WorkerContext() }
   }
 
-  func push(
+  func rasterize(
     ops: Span<DrawOp>,
-    pixels: inout MutableSpan<Pixel>,
+    into pixels: inout MutableSpan<Pixel>,
     width: Int,
-    height: Int
+    height: Int,
+    stride: Int
   ) {
     guard width > 0, height > 0, ops.count > 0 else { return }
     defer {
@@ -129,11 +130,13 @@ final class SparseStripRenderer {
         let y = i / wideTileXCount
         drawWideTile(
           x: x, y: y, ops: allCommands.extracting(offsets[i]..<offsets[i + 1]),
-          pixels: buffer.baseAddress!, width: width, height: height)
+          pixels: buffer.baseAddress!, width: width, height: height, stride: stride)
       }
     }
   }
 }
+
+extension SparseStripRenderer: Rasterizer {}
 
 struct Tile {
   let x: UInt16

@@ -1,65 +1,44 @@
-import Foundation
-
 public enum FillRule: Sendable, Equatable {
   case nonZero
   case evenOdd
 }
 
-/// A recorded, not-yet-rasterized draw. The canvas' transform is baked in when the op is recorded,
-/// so later transform changes do not retroactively move it.
-struct DrawOp {
+/// Transform is baked in at record time so later transform changes do not retroactively move it.
+struct DrawOp: Sendable {
   var path: Path
   var color: Color
   var transform: Affine
   var fillRule: FillRule = .nonZero
 }
 
-/// A pixel buffer plus the state a draw needs: the current transformation matrix and the fill
-/// algorithm to rasterize with. `draw` only records; nothing touches pixels until `flush`.
-///
-/// The canvas owns its pixel buffer and frees it on `deinit`. To keep the pixels past the canvas'
-/// lifetime, take them with `takePixels()`.
-public struct Canvas: ~Copyable {
-  public let width: Int
-  public let height: Int
-  public private(set) var pixels: UnsafeMutableBufferPointer<Pixel>
-
-  /// Which rasterizer `flush` runs. Set once here instead of at every call site.
-  public var fillAlgorithm: FillAlgorithm
-
-  /// Kept alive across flushes to reuse its coverage arenas and scratch buffers;
-  /// lazy so a scanline-only canvas never pays for them.
-  private lazy var sparseStripRenderer = SparseStripRenderer(threads: threadCount)
-
-  /// Kept alive across flushes to reuse its scratch buffers; lazy so the other modes
-  /// never pay for them.
-  private lazy var bandedScanlineRenderer = BandedScanlineRenderer(threads: threadCount)
-
-  /// The current transformation matrix, applied to every path recorded from now on.
-  public var transform: Affine
-
-  private var transformStack: [Affine] = []
-  private var ops: [DrawOp] = []
-  private let threadCount: Int
-
-  /// Draws recorded but not yet rasterized.
-  public var pendingCount: Int { ops.count }
-
-  public init(
+protocol Rasterizer: AnyObject {
+  func rasterize(
+    ops: Span<DrawOp>,
+    into pixels: inout MutableSpan<Pixel>,
     width: Int,
     height: Int,
-    fillAlgorithm: FillAlgorithm = .default,
-    transform: Affine = .identity,
-    threads: Int? = nil
-  ) {
-    precondition(width > 0 && height > 0, "canvas must have a positive size")
-    precondition(threads == nil || threads! > 0, "threads must be positive")
-    self.threadCount = threads ?? max(1, getRealCoreCount())
+    stride: Int
+  )
+}
+
+// MARK: - Surface
+
+/// Owned 2D pixel buffer; frees its storage on `deinit`.
+public struct Surface: ~Copyable {
+  public let width: Int
+  public let height: Int
+  /// Row length in pixels (`stride >= width`).
+  public let stride: Int
+  public private(set) var pixels: UnsafeMutableBufferPointer<Pixel>
+
+  public init(width: Int, height: Int, stride: Int? = nil) {
+    let stride = stride ?? width
+    precondition(width > 0 && height > 0, "surface must have a positive size")
+    precondition(stride >= width, "stride must be at least width")
     self.width = width
     self.height = height
-    self.fillAlgorithm = fillAlgorithm
-    self.transform = transform
-    self.pixels = .allocate(capacity: width * height)
+    self.stride = stride
+    self.pixels = .allocate(capacity: stride * height)
     self.pixels.initialize(repeating: .zero)
   }
 
@@ -67,92 +46,170 @@ public struct Canvas: ~Copyable {
     pixels.deallocate()
   }
 
-  // MARK: - Transform state
-
-  /// Pushes the current transform so a later `restoreState()` brings it back.
-  public mutating func saveState() {
-    transformStack.append(transform)
+  public mutating func clear(to color: Color = .transparent) {
+    pixels.update(repeating: color.storage)
   }
+
+  public func save(to path: String) throws {
+    try writePng(
+      pixels: UnsafeBufferPointer(pixels), width: width, height: height, stride: stride, to: path)
+  }
+}
+
+// MARK: - Recording
+
+/// Reusable list of draw operations plus a transform stack.
+/// `Renderer.render` borrows a `Recording` without clearing it, so it can be replayed across
+/// frames or targets (or built on another thread).
+public struct Recording: Sendable {
+  public var transform: Affine
+  private var transformStack: [Affine] = []
+  var ops: [DrawOp] = []
+
+  public var count: Int { ops.count }
+
+  public init(transform: Affine = .identity) {
+    self.transform = transform
+  }
+
+  public mutating func saveState() { transformStack.append(transform) }
 
   public mutating func restoreState() {
     guard let previous = transformStack.popLast() else { return }
     transform = previous
   }
 
-  /// Runs `body` with the transform saved, restoring it afterwards even if `body` throws.
+  public mutating func withSavedTransform<T>(_ body: (inout Recording) throws -> T) rethrows -> T {
+    saveState()
+    defer { restoreState() }
+    return try body(&self)
+  }
+
+  public mutating func translate(x: Float, y: Float) { transform.translate(x: x, y: y) }
+  public mutating func scale(x: Float, y: Float) { transform.scale(x: x, y: y) }
+  public mutating func rotate(_ angle: Angle) { transform.rotate(angle) }
+  public mutating func concatenate(_ other: Affine) { transform = transform.multiplied(by: other) }
+
+  /// Pass `transform` to override `self.transform` for this op alone.
+  public mutating func fill(
+    _ path: Path, color: Color, fillRule: FillRule = .nonZero, transform: Affine? = nil
+  ) {
+    ops.append(
+      DrawOp(path: path, color: color, transform: transform ?? self.transform, fillRule: fillRule))
+  }
+
+  public mutating func clear(keepingCapacity: Bool = true) {
+    ops.removeAll(keepingCapacity: keepingCapacity)
+  }
+}
+
+// MARK: - Renderer
+
+/// Owns a long-lived rasterizer backend (worker contexts, arenas, scratch buffers) so it stays
+/// warm across frames, resizes, and target surfaces.
+public final class Renderer {
+  public let fillAlgorithm: FillAlgorithm
+  private let rasterizer: any Rasterizer
+
+  public init(fillAlgorithm: FillAlgorithm = .default, threads: Int? = nil) {
+    if let threads { precondition(threads > 0, "threads must be positive") }
+    let threadCount = threads ?? max(1, getRealCoreCount())
+    self.fillAlgorithm = fillAlgorithm
+    self.rasterizer =
+      switch fillAlgorithm {
+      case .scanline: ScanlineRenderer()
+      case .sparseStrip: SparseStripRenderer(threads: threadCount)
+      case .bandedScanline: BandedScanlineRenderer(threads: threadCount)
+      }
+  }
+
+  /// Rasterizes `recording` into `surface` without modifying or clearing `recording`.
+  public func render(_ recording: borrowing Recording, into surface: inout Surface) {
+    var span = surface.pixels.mutableSpan
+    render(
+      recording, into: &span, width: surface.width, height: surface.height, stride: surface.stride)
+  }
+
+  /// Rasterizes `recording` into an arbitrary pixel buffer without clearing `recording`.
+  /// `stride` is in pixels and defaults to `width`.
+  public func render(
+    _ recording: borrowing Recording,
+    into pixels: inout MutableSpan<Pixel>,
+    width: Int,
+    height: Int,
+    stride: Int? = nil
+  ) {
+    let stride = stride ?? width
+    precondition(stride >= width, "stride must be at least width")
+    guard width > 0, height > 0, !recording.ops.isEmpty else { return }
+    precondition(
+      pixels.count >= (height - 1) * stride + width, "pixel buffer smaller than the image")
+
+    rasterizer.rasterize(
+      ops: recording.ops.span, into: &pixels, width: width, height: height, stride: stride)
+  }
+}
+
+// MARK: - Canvas
+
+/// Convenience wrapper combining a `Renderer` and a `Recording`.
+/// `render(into:)` flushes `recording` and clears it (keeping capacity).
+public struct Canvas {
+  public var recording: Recording
+  public let renderer: Renderer
+
+  public init(renderer: Renderer, transform: Affine = .identity) {
+    self.renderer = renderer
+    self.recording = Recording(transform: transform)
+  }
+
+  public init(
+    fillAlgorithm: FillAlgorithm = .default,
+    transform: Affine = .identity,
+    threads: Int? = nil
+  ) {
+    self.init(renderer: Renderer(fillAlgorithm: fillAlgorithm, threads: threads), transform: transform)
+  }
+
+  public var fillAlgorithm: FillAlgorithm { renderer.fillAlgorithm }
+  public var pendingCount: Int { recording.count }
+
+  public var transform: Affine {
+    get { recording.transform }
+    set { recording.transform = newValue }
+  }
+
+  public mutating func saveState() { recording.saveState() }
+  public mutating func restoreState() { recording.restoreState() }
+
   public mutating func withSavedTransform<T>(_ body: (inout Canvas) throws -> T) rethrows -> T {
     saveState()
     defer { restoreState() }
     return try body(&self)
   }
 
-  public mutating func translate(x: Float, y: Float) {
-    transform.translate(x: x, y: y)
-  }
+  public mutating func translate(x: Float, y: Float) { recording.translate(x: x, y: y) }
+  public mutating func scale(x: Float, y: Float) { recording.scale(x: x, y: y) }
+  public mutating func rotate(_ angle: Angle) { recording.rotate(angle) }
+  public mutating func concatenate(_ other: Affine) { recording.concatenate(other) }
 
-  public mutating func scale(x: Float, y: Float) {
-    transform.scale(x: x, y: y)
-  }
-
-  public mutating func rotate(_ angle: Angle) {
-    transform.rotate(angle)
-  }
-
-  public mutating func concatenate(_ other: Affine) {
-    transform = transform.multiplied(by: other)
-  }
-
-  // MARK: - Recording
-
-  /// Records a fill of `path` with `color`. Pass `transform` to override the canvas' current
-  /// matrix for this op alone; otherwise the current matrix is used.
-  public mutating func draw(
-    _ path: Path, color: Color, transform: Affine? = nil, fillRule: FillRule = .nonZero
+  public mutating func fill(
+    _ path: Path, color: Color, fillRule: FillRule = .nonZero, transform: Affine? = nil
   ) {
-    ops.append(
-      DrawOp(path: path, color: color, transform: transform ?? self.transform, fillRule: fillRule))
+    recording.fill(path, color: color, fillRule: fillRule, transform: transform)
   }
 
-  /// Throws away every recorded op without rasterizing any of them.
-  public mutating func discard() {
-    ops.removeAll(keepingCapacity: true)
+  public mutating func discard() { recording.clear() }
+
+  public mutating func render(into surface: inout Surface) {
+    renderer.render(recording, into: &surface)
+    recording.clear()
   }
 
-  /// Overwrites every pixel with `color`. Rasterizes immediately: it ignores the transform and
-  /// clobbers whatever is there, so ordering against recorded ops would be a lie.
-  public mutating func clear(to color: Color = Color(.srgb, red: 0, green: 0, blue: 0, alpha: 0)) {
-    pixels.update(repeating: color.storage)
-  }
-
-  // MARK: - Rasterizing
-
-  /// Rasterizes every recorded op in record order, then clears the queue.
-  public mutating func flush() {
-    guard !ops.isEmpty else { return }
-
-    var span = pixels.mutableSpan
-    switch self.fillAlgorithm {
-    case .scanline:
-      for op in ops {
-        fillScanline(
-          path: op.path, color: op.color, transform: op.transform, fillRule: op.fillRule,
-          pixels: &span, width: width, height: height)
-      }
-    case .sparseStrip:
-      sparseStripRenderer.push(ops: ops.span, pixels: &span, width: width, height: height)
-    case .bandedScanline:
-      bandedScanlineRenderer.push(ops: ops.span, pixels: &span, width: width, height: height)
-    }
-
-    ops.removeAll(keepingCapacity: true)
-  }
-
-  // MARK: - Output
-
-  /// Flushes, then writes the pixels to `path` as a PNG. Flushing first so a pending draw
-  /// cannot silently miss the file.
-  public mutating func save(to path: String) throws {
-    flush()
-    try writePng(pixels: UnsafeBufferPointer(pixels), width: width, height: height, to: path)
+  public mutating func render(
+    into pixels: inout MutableSpan<Pixel>, width: Int, height: Int, stride: Int? = nil
+  ) {
+    renderer.render(recording, into: &pixels, width: width, height: height, stride: stride)
+    recording.clear()
   }
 }

@@ -14,8 +14,13 @@ func benchSvg(
 
   let width = Int((svg.width * scale).rounded(.up))
   let height = Int((svg.height * scale).rounded(.up))
-  var canvas = Canvas(width: width, height: height, fillAlgorithm: algorithm, threads: threads)
-  canvas.scale(x: scale, y: scale)
+  var surface = Surface(width: width, height: height)
+  let renderer = Renderer(fillAlgorithm: algorithm, threads: threads)
+  var recording = Recording()
+  recording.scale(x: scale, y: scale)
+  for (path, color) in drawList {
+    recording.fill(path, color: color)
+  }
 
   let clock = ContinuousClock()
   var durations: [Duration] = []
@@ -23,11 +28,8 @@ func benchSvg(
 
   for _ in 0..<iterations {
     let start = clock.now
-    canvas.clear()
-    for (path, color) in drawList {
-      canvas.draw(path, color: color)
-    }
-    canvas.flush()
+    surface.clear()
+    renderer.render(recording, into: &surface)
     durations.append(clock.now - start)
   }
 

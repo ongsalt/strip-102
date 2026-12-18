@@ -93,9 +93,13 @@ public func fillScanline(
   fillRule: FillRule = .nonZero,
   pixels: inout MutableSpan<Pixel>,
   width: Int,
-  height: Int
+  height: Int,
+  stride: Int? = nil
 ) {
-  precondition(pixels.count >= width * height, "pixel buffer smaller than the image")
+  let stride = stride ?? width
+  precondition(
+    stride >= width && (height == 0 || pixels.count >= (height - 1) * stride + width),
+    "pixel buffer smaller than the image")
   guard width > 0, height > 0 else { return }
 
   let lines = path.breakIntoLines(transform: transform)
@@ -230,8 +234,32 @@ public func fillScanline(
         continue
       }
 
-      // y < height, x < w, and `pixels` holds at least width * height of them
-      blend(source, &pixels[unchecked: w * y + x], opacity)
+      // y < height, x < w, and `pixels` holds at least (height - 1) * stride + width of them
+      blend(source, &pixels[unchecked: stride * y + x], opacity)
+    }
+  }
+}
+
+final class ScanlineRenderer {}
+
+extension ScanlineRenderer: Rasterizer {
+  func rasterize(
+    ops: Span<DrawOp>,
+    into pixels: inout MutableSpan<Pixel>,
+    width: Int,
+    height: Int,
+    stride: Int
+  ) {
+    for i in ops.indices {
+      fillScanline(
+        path: ops[unchecked: i].path,
+        color: ops[unchecked: i].color,
+        transform: ops[unchecked: i].transform,
+        fillRule: ops[unchecked: i].fillRule,
+        pixels: &pixels,
+        width: width,
+        height: height,
+        stride: stride)
     }
   }
 }
