@@ -133,10 +133,11 @@ public struct Color8: Sendable, Equatable, Hashable {
     self.alpha = alpha
   }
 
-  public init(_ color: Color) {
-    self.red = UInt8((color.red.clamped(from: 0, to: 1) * 255).rounded())
-    self.green = UInt8((color.green.clamped(from: 0, to: 1) * 255).rounded())
-    self.blue = UInt8((color.blue.clamped(from: 0, to: 1) * 255).rounded())
-    self.alpha = UInt8((color.alpha.clamped(from: 0, to: 1) * 255).rounded())
+  public init(_ color: Color, in targetSpace: ColorSpace = .srgb) {
+    let c = color.colorSpace == targetSpace ? color : color.gamutMapped(to: targetSpace)
+    self.red = UInt8((c.red.clamped(from: 0, to: 1) * 255).rounded())
+    self.green = UInt8((c.green.clamped(from: 0, to: 1) * 255).rounded())
+    self.blue = UInt8((c.blue.clamped(from: 0, to: 1) * 255).rounded())
+    self.alpha = UInt8((c.alpha.clamped(from: 0, to: 1) * 255).rounded())
   }
 }

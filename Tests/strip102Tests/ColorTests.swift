@@ -217,3 +217,47 @@ private extension ColorInterpolatingSpace {
   #expect(abs(mid.green - 0.5) < 1e-4)
   #expect(abs(mid.blue - 0.5) < 1e-4)
 }
+
+@Test func allRasterizersRespectSurfaceColorSpace() throws {
+  let square = Path { p in
+    p.move(to: Point(2, 2))
+    p.line(to: Point(14, 2))
+    p.line(to: Point(14, 14))
+    p.line(to: Point(2, 14))
+    p.close()
+  }
+
+  // 1. Rendering an sRGB color into a .linearSRGB surface stores linearized values across all 4 backends
+  let srgbMidGray = Color(.srgb, red: 0.5, green: 0.5, blue: 0.5)
+  let expectedLinear = srgbMidGray.storage(in: .linearSRGB)
+  #expect(unpack(expectedLinear).x < 60.0)  // 0.5^2.2 ≈ 0.214 -> ~55/255, far below 128!
+
+  var rec = Recording()
+  rec.fill(square, color: srgbMidGray)
+
+  for algo in FillAlgorithm.allCases {
+    var surf = Surface(width: 16, height: 16, colorSpace: .linearSRGB)
+    let renderer = Renderer(fillAlgorithm: algo, threads: 2)
+    renderer.render(rec, into: &surf)
+    let px = unpack(surf.pixels[8 * 16 + 8])
+    let exp = unpack(expectedLinear)
+    #expect(abs(px.x - exp.x) <= 1.0, "algo=\(algo) got=\(px.x) expected=\(exp.x)")
+    #expect(abs(px.y - exp.y) <= 1.0, "algo=\(algo) got=\(px.y) expected=\(exp.y)")
+    #expect(abs(px.z - exp.z) <= 1.0, "algo=\(algo) got=\(px.z) expected=\(exp.z)")
+  }
+
+  // 2. Saving a .linearSRGB surface to PNG encodes back to sRGB (~128/255)
+  #if ImageIO
+    let tmpPath = FileManager.default.temporaryDirectory
+      .appendingPathComponent("strip102_linear_png_\(UUID().uuidString).png").path
+    defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+
+    var linSurf = Surface(width: 4, height: 4, colorSpace: .linearSRGB)
+    linSurf.clear(to: srgbMidGray)
+    try linSurf.save(to: tmpPath)
+
+    let loaded = try Image(contentsOfFile: tmpPath)
+    let px = unpack(loaded[0, 0])
+    #expect(abs(px.x - 128.0) <= 2.0, "expected sRGB ~128, got \(px.x)")
+  #endif
+}

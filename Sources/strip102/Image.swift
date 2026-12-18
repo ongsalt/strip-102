@@ -37,6 +37,8 @@ public struct Image: @unchecked Sendable {
   public let height: Int
   /// Row length in pixels (`stride >= width`).
   public let stride: Int
+  /// Color space of the stored premultiplied pixels.
+  public let colorSpace: ColorSpace
   /// True when every pixel in this image has full alpha.
   public let isOpaque: Bool
 
@@ -48,6 +50,7 @@ public struct Image: @unchecked Sendable {
     width: Int,
     height: Int,
     stride: Int,
+    colorSpace: ColorSpace = .srgb,
     isOpaque: Bool? = nil
   ) {
     precondition(width > 0 && height > 0, "image must have a positive size")
@@ -60,6 +63,7 @@ public struct Image: @unchecked Sendable {
     self.width = width
     self.height = height
     self.stride = stride
+    self.colorSpace = colorSpace
     self.isOpaque =
       isOpaque ?? detectOpaque(base: self.baseAddress, width: width, height: height, stride: stride)
   }
@@ -70,6 +74,7 @@ public struct Image: @unchecked Sendable {
     width: Int,
     height: Int,
     stride: Int,
+    colorSpace: ColorSpace,
     isOpaque: Bool
   ) {
     self.storage = storage
@@ -77,6 +82,7 @@ public struct Image: @unchecked Sendable {
     self.width = width
     self.height = height
     self.stride = stride
+    self.colorSpace = colorSpace
     self.isOpaque = isOpaque
   }
 
@@ -88,6 +94,7 @@ public struct Image: @unchecked Sendable {
     width: Int,
     height: Int,
     stride: Int? = nil,
+    colorSpace: ColorSpace = .srgb,
     isOpaque: Bool? = nil
   ) {
     let srcStride = stride ?? width
@@ -111,7 +118,8 @@ public struct Image: @unchecked Sendable {
     }
 
     self.init(
-      takingOwnershipOf: dst, width: width, height: height, stride: width, isOpaque: isOpaque)
+      takingOwnershipOf: dst, width: width, height: height, stride: width,
+      colorSpace: colorSpace, isOpaque: isOpaque)
   }
 
   /// Creates an `Image` from raw 8-bit RGBA bytes, premultiplying when `alphaMode == .straight`.
@@ -120,7 +128,8 @@ public struct Image: @unchecked Sendable {
     width: Int,
     height: Int,
     strideBytes: Int? = nil,
-    alphaMode: AlphaMode = .straight
+    alphaMode: AlphaMode = .straight,
+    colorSpace: ColorSpace = .srgb
   ) {
     let rowBytes = width * 4
     let srcStrideBytes = strideBytes ?? rowBytes
@@ -183,12 +192,13 @@ public struct Image: @unchecked Sendable {
     }
 
     self.init(
-      takingOwnershipOf: dst, width: width, height: height, stride: width, isOpaque: allOpaque)
+      takingOwnershipOf: dst, width: width, height: height, stride: width,
+      colorSpace: colorSpace, isOpaque: allOpaque)
   }
 
   #if ImageIO
     /// Loads an image file (PNG, JPEG, BMP, TGA, GIF, etc.) via `stb_image`.
-    public init(contentsOfFile path: String) throws {
+    public init(contentsOfFile path: String, colorSpace: ColorSpace = .srgb) throws {
       var w: Int32 = 0
       var h: Int32 = 0
       var channels: Int32 = 0
@@ -204,11 +214,12 @@ public struct Image: @unchecked Sendable {
         throw ImageReadError(path: path, reason: "invalid image dimensions (\(width)x\(height))")
       }
       let buf = UnsafeBufferPointer(start: raw, count: width * height * 4)
-      self.init(rgba8: buf.span, width: width, height: height, alphaMode: .straight)
+      self.init(
+        rgba8: buf.span, width: width, height: height, alphaMode: .straight, colorSpace: colorSpace)
     }
 
     /// Decodes an in-memory image (PNG, JPEG, BMP, TGA, GIF, etc.) via `stb_image`.
-    public init(encodedBytes bytes: Span<UInt8>) throws {
+    public init(encodedBytes bytes: Span<UInt8>, colorSpace: ColorSpace = .srgb) throws {
       var w: Int32 = 0
       var h: Int32 = 0
       var channels: Int32 = 0
@@ -231,7 +242,8 @@ public struct Image: @unchecked Sendable {
           path: "<memory>", reason: "invalid image dimensions (\(width)x\(height))")
       }
       let buf = UnsafeBufferPointer(start: raw, count: width * height * 4)
-      self.init(rgba8: buf.span, width: width, height: height, alphaMode: .straight)
+      self.init(
+        rgba8: buf.span, width: width, height: height, alphaMode: .straight, colorSpace: colorSpace)
     }
   #endif
 
@@ -256,6 +268,7 @@ public struct Image: @unchecked Sendable {
       width: width,
       height: height,
       stride: stride,
+      colorSpace: colorSpace,
       isOpaque: subOpaque)
   }
 
@@ -275,9 +288,9 @@ public struct Image: @unchecked Sendable {
     return _overrideLifetime(s, borrowing: self)
   }
 
-  /// Copies this image into a tightly packed mutable `Surface`.
+  /// Copies this image into a tightly packed mutable `Surface` in the same color space.
   public func copyToSurface() -> Surface {
-    let surface = Surface(width: width, height: height)
+    let surface = Surface(width: width, height: height, colorSpace: colorSpace)
     let dstBase = surface.pixels.baseAddress!
     if stride == width {
       dstBase.update(from: baseAddress, count: width * height)
@@ -290,12 +303,12 @@ public struct Image: @unchecked Sendable {
   }
 
   #if ImageIO
-    /// Writes this image as a straight-alpha PNG.
+    /// Writes this image as a straight-alpha sRGB PNG (converting from `colorSpace` if needed).
     public func save(to path: String) throws {
       let validCount = (height - 1) * stride + width
       try writePng(
         pixels: UnsafeBufferPointer(start: baseAddress, count: validCount),
-        width: width, height: height, stride: stride, to: path)
+        width: width, height: height, stride: stride, colorSpace: colorSpace, to: path)
     }
   #endif
 }

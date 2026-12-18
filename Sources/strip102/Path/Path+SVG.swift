@@ -26,12 +26,13 @@ public struct SVG: Sendable {
   public func rasterize(
     scale: Float = 1.0,
     algorithm: FillAlgorithm = .default,
-    threads: Int? = nil
+    threads: Int? = nil,
+    colorSpace: ColorSpace = .srgb
   ) -> Surface {
     let width = Int((self.width * scale).rounded(.up))
     let height = Int((self.height * scale).rounded(.up))
 
-    var surface = Surface(width: width, height: height)
+    var surface = Surface(width: width, height: height, colorSpace: colorSpace)
     var canvas = Canvas(fillAlgorithm: algorithm, threads: threads)
     canvas.scale(x: scale, y: scale)
 

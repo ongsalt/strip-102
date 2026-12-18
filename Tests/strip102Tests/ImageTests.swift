@@ -5,12 +5,13 @@ import Testing
 @Test func surfaceIntoImageZeroCopyAndSnapshotIndependence() {
   var surface = Surface(width: 8, height: 6, stride: 12)
   surface.clear(to: .red)
-  let redPixel = Color.red.storage
-  let bluePixel = Color.blue.storage
+  let redPixel = Color.red.storage(in: surface.colorSpace)
+  let bluePixel = Color.blue.storage(in: surface.colorSpace)
 
   // Snapshot copies pixels and stays unchanged when surface is mutated later.
   let snap = surface.snapshot()
   #expect(snap.width == 8 && snap.height == 6 && snap.stride == 8)
+  #expect(snap.colorSpace == .srgb)
   #expect(snap.isOpaque)
   #expect(snap[0, 0] == redPixel && snap[7, 5] == redPixel)
 
@@ -22,6 +23,7 @@ import Testing
   let moved = surface.intoImage()
   #expect(moved.baseAddress == originalPtr)
   #expect(moved.width == 8 && moved.height == 6 && moved.stride == 12)
+  #expect(moved.colorSpace == .srgb)
   #expect(moved.isOpaque)
   #expect(moved[3, 2] == bluePixel)
 }
@@ -157,10 +159,11 @@ import Testing
 #endif
 
 @Test func imageConcurrentReadAcrossWorkers() {
-  var surface = Surface(width: 16, height: 16)
+  var surface = Surface(width: 16, height: 16, colorSpace: .displayP3)
   surface.clear(to: .purple)
   let image = surface.intoImage()
-  let expected = Color.purple.storage
+  #expect(image.colorSpace == .displayP3)
+  let expected = Color.purple.storage(in: .displayP3)
 
   var mismatches = [Int](repeating: 0, count: 4)
   mismatches.parallelFill(count: 4, threads: 4) { _, _ in

@@ -102,6 +102,7 @@ func fillSparseStrips(
   width: Int,
   height: Int,
   stride: Int,
+  colorSpace: ColorSpace = .srgb,
   cache: inout SparseStripCache
 ) {
   guard width > 0, height > 0, ops.count > 0 else { return }
@@ -137,6 +138,7 @@ func fillSparseStrips(
     width: width,
     height: height,
     stride: stride,
+    colorSpace: colorSpace,
     threads: threads
   )
 }
@@ -150,6 +152,7 @@ private func compositeWideTiles(
   width: Int,
   height: Int,
   stride: Int,
+  colorSpace: ColorSpace,
   threads: Int
 ) {
   let wideTileXCount = (width + WIDE_TILE_WIDTH - 1) / WIDE_TILE_WIDTH
@@ -160,6 +163,7 @@ private func compositeWideTiles(
     workers: workers,
     ops: ops,
     tileSize: TILE_SIZE,
+    colorSpace: colorSpace,
     threads: threads,
     arena: &wideTileArena
   )

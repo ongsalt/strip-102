@@ -1,6 +1,6 @@
 enum WideTileDrawOp: @unchecked Sendable, BitwiseCopyable {
-  case solid(x: UInt16, w: UInt16, Color)
-  case aa(x: UInt16, w: UInt16, Color, coverage: UnsafePointer<Float>)
+  case solid(x: UInt16, w: UInt16, PixelF)
+  case aa(x: UInt16, w: UInt16, PixelF, coverage: UnsafePointer<Float>)
 }
 
 /// nested array, flatten, with offset table (arena-backed, valid until frame arena reset)
@@ -18,12 +18,20 @@ func generateWideTileCommands(
   workers: Span<WorkerContext>,
   ops: Span<DrawOp>,
   tileSize: Int,
+  colorSpace: ColorSpace,
   threads: Int,
   arena: inout BumpAllocator
 ) -> WideTileCommands {
   let wideTileXCount = Int((Float(width) / Float(WIDE_TILE_WIDTH)).rounded(.up))
   let wideTileYCount = Int((Float(height) / Float(TILE_SIZE)).rounded(.up))
   let tileCount = wideTileXCount * wideTileYCount
+
+  // Pre-convert each DrawOp's color into the target colorSpace once (instead of per wide tile).
+  let opColors = arena.allocate(PixelF.self, count: ops.count)
+  for i in ops.indices {
+    opColors[i] = ops[unchecked: i].color.pixel(in: colorSpace)
+  }
+  let opColorsRO = UnsafeBufferPointer(opColors)
 
   let threadCount = max(1, min(threads, wideTileYCount))
   let rowChunk = (wideTileYCount + threadCount - 1) / threadCount
@@ -38,7 +46,7 @@ func generateWideTileCommands(
       let yEnd = min(yStart + rowChunk, wideTileYCount)
       guard yStart < yEnd else { return }
       walkStrips(
-        ops: ops, stripSlices: stripSlices, workers: workers, tileSize: tileSize,
+        opColors: opColorsRO.span, stripSlices: stripSlices, workers: workers, tileSize: tileSize,
         wideTileXCount: wideTileXCount, tileCount: tileCount, yStart: yStart, yEnd: yEnd
       ) { index, _ in
         countsBuffer[index] += 1
@@ -81,7 +89,7 @@ func generateWideTileCommands(
       let yEnd = min(yStart + rowChunk, wideTileYCount)
       guard yStart < yEnd else { return }
       walkStrips(
-        ops: ops, stripSlices: stripSlices, workers: workers, tileSize: tileSize,
+        opColors: opColorsRO.span, stripSlices: stripSlices, workers: workers, tileSize: tileSize,
         wideTileXCount: wideTileXCount, tileCount: tileCount, yStart: yStart, yEnd: yEnd
       ) { index, op in
         let position = cursorBuffer[index]
@@ -100,7 +108,7 @@ func generateWideTileCommands(
 // shared splitting/geometry logic between the counting and filling passes, so they can't drift
 @inline(__always)
 private func walkStrips(
-  ops: Span<DrawOp>,
+  opColors: Span<PixelF>,
   stripSlices: Span<StripSlice>,
   workers: Span<WorkerContext>,
   tileSize: Int,
@@ -110,12 +118,13 @@ private func walkStrips(
   yEnd: Int,
   emit: (Int, WideTileDrawOp) -> Void
 ) {
-  for i in ops.indices {
+  for i in opColors.indices {
     let slice = stripSlices[unchecked: i]
     let stripStart = Int(slice.start)
     let stripEnd = stripStart + Int(slice.count)
     guard stripStart < stripEnd else { continue }
     let workerStrips = workers[unchecked: Int(slice.worker)].strips.span
+    let source = opColors[unchecked: i]
     // in tile unit (x, y), end of the last strip emitted on this row
     var lastStripEnd: (x: Int, y: Int)?
     for s in stripStart..<stripEnd {
@@ -157,7 +166,7 @@ private func walkStrips(
               WideTileDrawOp.solid(
                 x: UInt16(localX),
                 w: UInt16(filledWidth),
-                ops[i].color
+                source
               )
             )
           }
@@ -184,7 +193,7 @@ private func walkStrips(
           WideTileDrawOp.aa(
             x: currentX,
             w: UInt16(consumed),  // it tile unit, should not overflow
-            ops[i].color,
+            source,
             coverage: strip.coverage + currentOffset * TILE_SIZE * TILE_SIZE
           )
         )
@@ -223,13 +232,12 @@ func drawWideTile(
 
   for i in ops.indices {
     switch ops[unchecked: i] {
-    case .solid(let x, let w, let color):
+    case .solid(let x, let w, let source):
       let startX = tileStartX + Int(x) * TILE_SIZE
       let endX = min(startX + Int(w) * TILE_SIZE, width)
       guard startX < endX else { continue }
 
-      let source = color.pixel
-      if color.alpha == 1.0 {
+      if source.w >= 255.0 {
         let solidPixel = pack(source)
         for row in 0..<rowCount {
           let rowStart = (tileStartY + row) * stride
@@ -245,13 +253,12 @@ func drawWideTile(
         }
       }
 
-    case .aa(let x, let w, let color, let coverage):
+    case .aa(let x, let w, let source, let coverage):
       let startX = tileStartX + Int(x) * TILE_SIZE  // actual pixel
       let endX = min(startX + Int(w) * TILE_SIZE, width)
       // print(" - Executing aa at x=\(startX)...\(endX)")
       guard startX < endX else { continue }
 
-      let source = color.pixel
       for column in 0..<(endX - startX) {
         // column major, 4 rows per pixel column
         let columnStart = column * TILE_SIZE

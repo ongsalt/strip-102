@@ -207,7 +207,8 @@ final class SBIRRenderer: @unchecked Sendable {
     into pixels: inout MutableSpan<Pixel>,
     width: Int,
     height: Int,
-    stride: Int
+    stride: Int,
+    colorSpace: ColorSpace = .srgb
   ) {
     let opCount = ops.count
     guard width > 0, height > 0, opCount > 0 else { return }
@@ -236,6 +237,7 @@ final class SBIRRenderer: @unchecked Sendable {
         width: width,
         height: height,
         wideTileYCount: wideTileYCount,
+        colorSpace: colorSpace,
         into: &metasPtr[i]
       )
     }
@@ -537,6 +539,7 @@ private func ingestOp(
   width: Int,
   height: Int,
   wideTileYCount: Int,
+  colorSpace: ColorSpace,
   into meta: inout OpMeta
 ) {
   let color = op.color
@@ -551,8 +554,7 @@ private func ingestOp(
     return
   }
 
-  let scaledA = alpha * 255.0
-  let pF = PixelF(color.red * scaledA, color.green * scaledA, color.blue * scaledA, scaledA)
+  let pF = color.pixel(in: colorSpace)
   meta.sR = pF.x
   meta.sG = pF.y
   meta.sB = pF.z

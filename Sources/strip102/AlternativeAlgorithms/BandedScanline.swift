@@ -162,7 +162,8 @@ final class BandedScanlineRenderer: @unchecked Sendable {
     into pixels: inout MutableSpan<Pixel>,
     width: Int,
     height: Int,
-    stride: Int
+    stride: Int,
+    colorSpace: ColorSpace = .srgb
   ) {
     guard width > 0, height > 0, ops.count > 0 else { return }
     ensureScratch(width: width)
@@ -193,7 +194,7 @@ final class BandedScanlineRenderer: @unchecked Sendable {
           frameArena: &workersPtr[thread].frame,
           scratchArena: &workersPtr[thread].scratch)
         jobsBuf[i] = BandJob(
-          source: ops[unchecked: i].color.pixel,
+          source: ops[unchecked: i].color.pixel(in: colorSpace),
           fillRule: ops[unchecked: i].fillRule,
           lines: banded)
       }

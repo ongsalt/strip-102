@@ -5,13 +5,14 @@
     public let path: String
   }
 
-  /// Writes the canvas as a PNG via stb_image_write, keeping the alpha channel, so the AA living
-  /// in partial coverage makes it into the file.
-  ///
-  /// The canvas stores premultiplied float; PNG wants straight RGBA8, so this is where the
-  /// unpremultiply and the quantization happen — once per image rather than once per blend.
+  /// Writes the canvas as a straight-alpha sRGB PNG via stb_image_write, converting from
+  /// `colorSpace` when needed (zero extra math when `colorSpace == .srgb`).
   func writePng(
-    pixels: UnsafeBufferPointer<Pixel>, width: Int, height: Int, stride: Int? = nil,
+    pixels: UnsafeBufferPointer<Pixel>,
+    width: Int,
+    height: Int,
+    stride: Int? = nil,
+    colorSpace: ColorSpace = .srgb,
     to filename: String
   ) throws {
     let stride = stride ?? width
@@ -19,6 +20,7 @@
       stride >= width && (height == 0 || pixels.count >= (height - 1) * stride + width),
       "pixel buffer smaller than the image")
 
+    let isSRGB = colorSpace == .srgb
     var bytes = [UInt8](repeating: 0, count: width * height * 4)
     for y in 0..<height {
       for x in 0..<width {
@@ -28,8 +30,21 @@
 
         // straight = premultiplied / alpha
         let working = unpack(pixel)
-        let scale = 255 / working.w
-        let straight = packBytes(working * PixelF(scale, scale, scale, 1))
+        let straight: SIMD4<UInt8>
+        if isSRGB {
+          let scale = 255 / working.w
+          straight = packBytes(working * PixelF(scale, scale, scale, 1))
+        } else {
+          let invA = 1.0 / working.w
+          let srcColor = Color(
+            colorSpace,
+            red: working.x * invA,
+            green: working.y * invA,
+            blue: working.z * invA,
+            alpha: working.w * (1.0 / 255.0))
+          let srgb = srcColor.gamutMapped(to: .srgb)
+          straight = packBytes(PixelF(srgb.red * 255, srgb.green * 255, srgb.blue * 255, working.w))
+        }
 
         let dst = (y * width + x) * 4
         bytes[dst + 0] = straight.x

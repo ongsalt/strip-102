@@ -56,15 +56,29 @@ func packBytes(_ value: PixelF) -> SIMD4<UInt8> {
 #endif
 
 extension Color {
-  /// this color premultiplied, in the working scale. Deliberately unclamped: out-of-range
-  /// values only get brought into range when they are packed.
+  /// this color premultiplied, in the working scale (in its own `colorSpace`).
   var pixel: PixelF {
-    let scaled = alpha * 255
+    let scaled = alpha.clamped(from: 0, to: 1) * 255
     return PixelF(red * scaled, green * scaled, blue * scaled, scaled)
   }
 
-  /// this color in the canvas' storage format
+  /// Converts `self` into `targetSpace` (gamut-mapping if needed) and returns premultiplied `PixelF`.
+  /// Zero conversion overhead when `colorSpace == targetSpace`.
+  @inline(__always)
+  func pixel(in targetSpace: ColorSpace) -> PixelF {
+    let c = colorSpace == targetSpace ? self : gamutMapped(to: targetSpace)
+    let scaled = c.alpha.clamped(from: 0, to: 1) * 255
+    return PixelF(c.red * scaled, c.green * scaled, c.blue * scaled, scaled)
+  }
+
+  /// this color in the canvas' storage format (in its own `colorSpace`)
   var storage: Pixel { pack(pixel) }
+
+  /// this color converted to `targetSpace` in the canvas' storage format
+  @inline(__always)
+  func storage(in targetSpace: ColorSpace) -> Pixel {
+    pack(pixel(in: targetSpace))
+  }
 }
 
 
@@ -96,12 +110,14 @@ public func fillScanline(
   pixels: inout MutableSpan<Pixel>,
   width: Int,
   height: Int,
-  stride: Int? = nil
+  stride: Int? = nil,
+  colorSpace: ColorSpace = .srgb
 ) {
   var arena = BumpAllocator()
   fillScanline(
     path: path, color: color, transform: transform, fillRule: fillRule,
-    pixels: &pixels, width: width, height: height, stride: stride, arena: &arena)
+    pixels: &pixels, width: width, height: height, stride: stride,
+    colorSpace: colorSpace, arena: &arena)
 }
 
 func fillScanline(
@@ -113,6 +129,7 @@ func fillScanline(
   width: Int,
   height: Int,
   stride: Int? = nil,
+  colorSpace: ColorSpace = .srgb,
   arena: inout BumpAllocator
 ) {
   let stride = stride ?? width
@@ -197,7 +214,7 @@ func fillScanline(
   var activeSegments = BumpArray<Int>(capacity: 64, in: &arena)
 
   // premultiply once per fill, not once per pixel
-  let source = color.pixel
+  let source = color.pixel(in: colorSpace)
 
   // x-range still holding nonzero values from the last row that wrote to the tables (empty
   // when dirtyStart > dirtyEnd). Only that range needs clearing before the next row's

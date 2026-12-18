@@ -4,15 +4,18 @@ public struct Surface: ~Copyable {
   public let height: Int
   /// Row length in pixels (`stride >= width`).
   public let stride: Int
+  /// Working RGB color space of the stored premultiplied pixels.
+  public let colorSpace: ColorSpace
   public private(set) var pixels: UnsafeMutableBufferPointer<Pixel>
 
-  public init(width: Int, height: Int, stride: Int? = nil) {
+  public init(width: Int, height: Int, stride: Int? = nil, colorSpace: ColorSpace = .srgb) {
     let stride = stride ?? width
     precondition(width > 0 && height > 0, "surface must have a positive size")
     precondition(stride >= width, "stride must be at least width")
     self.width = width
     self.height = height
     self.stride = stride
+    self.colorSpace = colorSpace
     self.pixels = .allocate(capacity: stride * height)
     self.pixels.initialize(repeating: .zero)
   }
@@ -22,13 +25,14 @@ public struct Surface: ~Copyable {
   }
 
   public mutating func clear(to color: Color = .transparent) {
-    pixels.update(repeating: color.storage)
+    pixels.update(repeating: color.storage(in: colorSpace))
   }
 
   #if ImageIO
     public func save(to path: String) throws {
       try writePng(
-        pixels: UnsafeBufferPointer(pixels), width: width, height: height, stride: stride, to: path)
+        pixels: UnsafeBufferPointer(pixels), width: width, height: height, stride: stride,
+        colorSpace: colorSpace, to: path)
     }
   #endif
 
@@ -38,12 +42,16 @@ public struct Surface: ~Copyable {
     let w = width
     let h = height
     let s = stride
+    let cs = colorSpace
     discard self
-    return Image(takingOwnershipOf: buf, width: w, height: h, stride: s, isOpaque: isOpaque)
+    return Image(
+      takingOwnershipOf: buf, width: w, height: h, stride: s, colorSpace: cs, isOpaque: isOpaque)
   }
 
   /// Copies this surface's pixels into an immutable `Image`, keeping `self` mutable.
   public func snapshot(isOpaque: Bool? = nil) -> Image {
-    Image(copying: pixels.span, width: width, height: height, stride: stride, isOpaque: isOpaque)
+    Image(
+      copying: pixels.span, width: width, height: height, stride: stride, colorSpace: colorSpace,
+      isOpaque: isOpaque)
   }
 }

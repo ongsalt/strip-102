@@ -47,7 +47,8 @@ private enum RasterizerBackend: ~Copyable {
     into pixels: inout MutableSpan<Pixel>,
     width: Int,
     height: Int,
-    stride: Int
+    stride: Int,
+    colorSpace: ColorSpace
   ) {
     switch consume self {
     case .scanline(var arena):
@@ -61,21 +62,25 @@ private enum RasterizerBackend: ~Copyable {
           width: width,
           height: height,
           stride: stride,
+          colorSpace: colorSpace,
           arena: &arena)
       }
       self = .scanline(arena)
     case .sparseStrip(var cache):
       fillSparseStrips(
-        ops: ops, into: &pixels, width: width, height: height, stride: stride, cache: &cache)
+        ops: ops, into: &pixels, width: width, height: height, stride: stride,
+        colorSpace: colorSpace, cache: &cache)
       self = .sparseStrip(cache)
     case .bandedScanline(let renderer):
       self = .bandedScanline(renderer)
       renderer.rasterize(
-        ops: ops, into: &pixels, width: width, height: height, stride: stride)
+        ops: ops, into: &pixels, width: width, height: height, stride: stride,
+        colorSpace: colorSpace)
     case .sbir(let renderer):
       self = .sbir(renderer)
       renderer.rasterize(
-        ops: ops, into: &pixels, width: width, height: height, stride: stride)
+        ops: ops, into: &pixels, width: width, height: height, stride: stride,
+        colorSpace: colorSpace)
     }
   }
 }
@@ -103,7 +108,8 @@ public final class Renderer {
   public func render(_ recording: borrowing Recording, into surface: inout Surface) {
     var span = surface.pixels.mutableSpan
     render(
-      recording, into: &span, width: surface.width, height: surface.height, stride: surface.stride)
+      recording, into: &span, width: surface.width, height: surface.height, stride: surface.stride,
+      colorSpace: surface.colorSpace)
   }
 
   /// Rasterizes `recording` into an arbitrary pixel buffer without clearing `recording`.
@@ -113,7 +119,8 @@ public final class Renderer {
     into pixels: inout MutableSpan<Pixel>,
     width: Int,
     height: Int,
-    stride: Int? = nil
+    stride: Int? = nil,
+    colorSpace: ColorSpace = .srgb
   ) {
     let stride = stride ?? width
     precondition(stride >= width, "stride must be at least width")
@@ -122,7 +129,8 @@ public final class Renderer {
       pixels.count >= (height - 1) * stride + width, "pixel buffer smaller than the image")
 
     backend.rasterize(
-      ops: recording.ops.span, into: &pixels, width: width, height: height, stride: stride)
+      ops: recording.ops.span, into: &pixels, width: width, height: height, stride: stride,
+      colorSpace: colorSpace)
   }
 }
 
@@ -187,9 +195,15 @@ public struct Canvas {
   }
 
   public mutating func render(
-    into pixels: inout MutableSpan<Pixel>, width: Int, height: Int, stride: Int? = nil
+    into pixels: inout MutableSpan<Pixel>,
+    width: Int,
+    height: Int,
+    stride: Int? = nil,
+    colorSpace: ColorSpace = .srgb
   ) {
-    renderer.render(recording, into: &pixels, width: width, height: height, stride: stride)
+    renderer.render(
+      recording, into: &pixels, width: width, height: height, stride: stride,
+      colorSpace: colorSpace)
     recording.clear()
   }
 }
