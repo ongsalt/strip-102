@@ -204,12 +204,12 @@ final class SBIRRenderer: @unchecked Sendable {
 
   func rasterize(
     ops: Span<DrawOp>,
-    into pixels: inout MutableSpan<Pixel>,
-    width: Int,
-    height: Int,
-    stride: Int,
-    colorSpace: ColorSpace = .srgb
+    into target: inout SurfaceView
   ) {
+    let width = target.width
+    let height = target.height
+    let stride = target.stride
+    let colorSpace = target.colorSpace
     let opCount = ops.count
     guard width > 0, height > 0, opCount > 0 else { return }
 
@@ -266,7 +266,7 @@ final class SBIRRenderer: @unchecked Sendable {
 
     // Stage 2: Dynamic Work-Stealing Front-to-Back Wide-Tile Execution
     nonisolated(unsafe) let twBase = tileWorkers.baseAddress!
-    pixels.withUnsafeMutableBufferPointer { pixBuf in
+    target.pixels.withUnsafeMutableBufferPointer { pixBuf in
       nonisolated(unsafe) let pixPtr = pixBuf.baseAddress!
       parallelFor(count: totalWideTiles, threads: coreCount) { wtIndex, thread in
         let entries = dirPtr[wtIndex]

@@ -98,13 +98,11 @@ struct SparseStripCache: ~Copyable {
 
 func fillSparseStrips(
   ops: Span<DrawOp>,
-  into pixels: inout MutableSpan<Pixel>,
-  width: Int,
-  height: Int,
-  stride: Int,
-  colorSpace: ColorSpace = .srgb,
+  into target: inout SurfaceView,
   cache: inout SparseStripCache
 ) {
+  let width = target.width
+  let height = target.height
   guard width > 0, height > 0, ops.count > 0 else { return }
   defer { cache.resetFrame() }
 
@@ -134,11 +132,7 @@ func fillSparseStrips(
     stripSlices: cache.opStrips.span.extracting(0..<ops.count),
     workers: cache.workers.span,
     wideTileArena: &cache.wideTileArena,
-    into: &pixels,
-    width: width,
-    height: height,
-    stride: stride,
-    colorSpace: colorSpace,
+    into: &target,
     threads: threads
   )
 }
@@ -148,13 +142,13 @@ private func compositeWideTiles(
   stripSlices: Span<StripSlice>,
   workers: Span<WorkerContext>,
   wideTileArena: inout BumpAllocator,
-  into pixels: inout MutableSpan<Pixel>,
-  width: Int,
-  height: Int,
-  stride: Int,
-  colorSpace: ColorSpace,
+  into target: inout SurfaceView,
   threads: Int
 ) {
+  let width = target.width
+  let height = target.height
+  let stride = target.stride
+  let colorSpace = target.colorSpace
   let wideTileXCount = (width + WIDE_TILE_WIDTH - 1) / WIDE_TILE_WIDTH
   let wideTileCommands = generateWideTileCommands(
     width: width,
@@ -171,7 +165,7 @@ private func compositeWideTiles(
   let tileCount = wideTileCommands.tileCount
   let allCommands = wideTileCommands.commands.span
   let offsets = wideTileCommands.offsets.span
-  pixels.withUnsafeMutableBufferPointer { buffer in
+  target.pixels.withUnsafeMutableBufferPointer { buffer in
     nonisolated(unsafe) let buffer = buffer
     parallelFor(count: tileCount, threads: threads) { i, _ in
       let x = i % wideTileXCount

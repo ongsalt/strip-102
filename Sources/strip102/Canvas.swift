@@ -44,11 +44,7 @@ private enum RasterizerBackend: ~Copyable {
 
   mutating func rasterize(
     ops: Span<DrawOp>,
-    into pixels: inout MutableSpan<Pixel>,
-    width: Int,
-    height: Int,
-    stride: Int,
-    colorSpace: ColorSpace
+    into target: inout SurfaceView
   ) {
     switch consume self {
     case .scanline(var arena):
@@ -58,29 +54,19 @@ private enum RasterizerBackend: ~Copyable {
           color: ops[unchecked: i].color,
           transform: ops[unchecked: i].transform,
           fillRule: ops[unchecked: i].fillRule,
-          pixels: &pixels,
-          width: width,
-          height: height,
-          stride: stride,
-          colorSpace: colorSpace,
+          into: &target,
           arena: &arena)
       }
       self = .scanline(arena)
     case .sparseStrip(var cache):
-      fillSparseStrips(
-        ops: ops, into: &pixels, width: width, height: height, stride: stride,
-        colorSpace: colorSpace, cache: &cache)
+      fillSparseStrips(ops: ops, into: &target, cache: &cache)
       self = .sparseStrip(cache)
     case .bandedScanline(let renderer):
       self = .bandedScanline(renderer)
-      renderer.rasterize(
-        ops: ops, into: &pixels, width: width, height: height, stride: stride,
-        colorSpace: colorSpace)
+      renderer.rasterize(ops: ops, into: &target)
     case .sbir(let renderer):
       self = .sbir(renderer)
-      renderer.rasterize(
-        ops: ops, into: &pixels, width: width, height: height, stride: stride,
-        colorSpace: colorSpace)
+      renderer.rasterize(ops: ops, into: &target)
     }
   }
 }
@@ -104,12 +90,16 @@ public final class Renderer {
       }
   }
 
+  /// Rasterizes `recording` into `target` without modifying or clearing `recording`.
+  public func render(_ recording: borrowing Recording, into target: inout SurfaceView) {
+    guard target.width > 0, target.height > 0, !recording.ops.isEmpty else { return }
+    backend.rasterize(ops: recording.ops.span, into: &target)
+  }
+
   /// Rasterizes `recording` into `surface` without modifying or clearing `recording`.
   public func render(_ recording: borrowing Recording, into surface: inout Surface) {
-    var span = surface.pixels.mutableSpan
-    render(
-      recording, into: &span, width: surface.width, height: surface.height, stride: surface.stride,
-      colorSpace: surface.colorSpace)
+    var view = surface.view
+    render(recording, into: &view)
   }
 
   /// Rasterizes `recording` into an arbitrary pixel buffer without clearing `recording`.
@@ -122,15 +112,9 @@ public final class Renderer {
     stride: Int? = nil,
     colorSpace: ColorSpace = .srgb
   ) {
-    let stride = stride ?? width
-    precondition(stride >= width, "stride must be at least width")
-    guard width > 0, height > 0, !recording.ops.isEmpty else { return }
-    precondition(
-      pixels.count >= (height - 1) * stride + width, "pixel buffer smaller than the image")
-
-    backend.rasterize(
-      ops: recording.ops.span, into: &pixels, width: width, height: height, stride: stride,
-      colorSpace: colorSpace)
+    var view = SurfaceView(
+      &pixels, width: width, height: height, stride: stride, colorSpace: colorSpace)
+    render(recording, into: &view)
   }
 }
 
@@ -188,6 +172,11 @@ public struct Canvas {
   }
 
   public mutating func discard() { recording.clear() }
+
+  public mutating func render(into target: inout SurfaceView) {
+    renderer.render(recording, into: &target)
+    recording.clear()
+  }
 
   public mutating func render(into surface: inout Surface) {
     renderer.render(recording, into: &surface)

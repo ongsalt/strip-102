@@ -159,12 +159,12 @@ final class BandedScanlineRenderer: @unchecked Sendable {
 
   func rasterize(
     ops: Span<DrawOp>,
-    into pixels: inout MutableSpan<Pixel>,
-    width: Int,
-    height: Int,
-    stride: Int,
-    colorSpace: ColorSpace = .srgb
+    into target: inout SurfaceView
   ) {
+    let width = target.width
+    let height = target.height
+    let stride = target.stride
+    let colorSpace = target.colorSpace
     guard width > 0, height > 0, ops.count > 0 else { return }
     ensureScratch(width: width)
 
@@ -202,7 +202,7 @@ final class BandedScanlineRenderer: @unchecked Sendable {
 
     nonisolated(unsafe) let scratch = scratch
     nonisolated(unsafe) let jobsRO = UnsafeBufferPointer(jobs)
-    pixels.withUnsafeMutableBufferPointer { buffer in
+    target.pixels.withUnsafeMutableBufferPointer { buffer in
       nonisolated(unsafe) let pixels = buffer.baseAddress!
 
       // bands own disjoint row ranges, so no two workers ever write the same pixel, and

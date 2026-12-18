@@ -24,8 +24,27 @@ public struct Surface: ~Copyable {
     pixels.deallocate()
   }
 
+  /// Non-owning mutable view borrowing this surface's storage.
+  public var view: SurfaceView {
+    @_lifetime(&self)
+    mutating get {
+      let v = SurfaceView(
+        unsafeBuffer: pixels, width: width, height: height, stride: stride, colorSpace: colorSpace)
+      return _overrideLifetime(v, mutating: &self)
+    }
+  }
+
+  /// Runs `body` with a mutable `SurfaceView` borrowing this surface's storage.
+  public mutating func withView<R, E: Error>(
+    _ body: (inout SurfaceView) throws(E) -> R
+  ) throws(E) -> R {
+    var v = view
+    return try body(&v)
+  }
+
   public mutating func clear(to color: Color = .transparent) {
-    pixels.update(repeating: color.storage(in: colorSpace))
+    var v = view
+    v.clear(to: color)
   }
 
   #if ImageIO

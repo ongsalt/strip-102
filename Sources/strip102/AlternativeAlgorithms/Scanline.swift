@@ -107,20 +107,15 @@ public func fillScanline(
   color: borrowing Color,
   transform: Affine = .identity,
   fillRule: FillRule = .nonZero,
-  pixels: inout MutableSpan<Pixel>,
-  width: Int,
-  height: Int,
-  stride: Int? = nil,
-  colorSpace: ColorSpace = .srgb
+  into target: inout SurfaceView
 ) {
   var arena = BumpAllocator()
   fillScanline(
     path: path, color: color, transform: transform, fillRule: fillRule,
-    pixels: &pixels, width: width, height: height, stride: stride,
-    colorSpace: colorSpace, arena: &arena)
+    into: &target, arena: &arena)
 }
 
-func fillScanline(
+public func fillScanline(
   path: borrowing Path,
   color: borrowing Color,
   transform: Affine = .identity,
@@ -129,13 +124,26 @@ func fillScanline(
   width: Int,
   height: Int,
   stride: Int? = nil,
-  colorSpace: ColorSpace = .srgb,
+  colorSpace: ColorSpace = .srgb
+) {
+  var view = SurfaceView(
+    &pixels, width: width, height: height, stride: stride, colorSpace: colorSpace)
+  fillScanline(
+    path: path, color: color, transform: transform, fillRule: fillRule, into: &view)
+}
+
+func fillScanline(
+  path: borrowing Path,
+  color: borrowing Color,
+  transform: Affine = .identity,
+  fillRule: FillRule = .nonZero,
+  into target: inout SurfaceView,
   arena: inout BumpAllocator
 ) {
-  let stride = stride ?? width
-  precondition(
-    stride >= width && (height == 0 || pixels.count >= (height - 1) * stride + width),
-    "pixel buffer smaller than the image")
+  let width = target.width
+  let height = target.height
+  let stride = target.stride
+  let colorSpace = target.colorSpace
   guard width > 0, height > 0 else { return }
 
   let saved = arena.mark()
@@ -323,8 +331,8 @@ func fillScanline(
         continue
       }
 
-      // y < height, x < w, and `pixels` holds at least (height - 1) * stride + width of them
-      blend(source, &pixels[unchecked: stride * y + x], opacity)
+      // y < height, x < w, and `target.pixels` holds at least (height - 1) * stride + width of them
+      blend(source, &target.pixels[unchecked: stride * y + x], opacity)
     }
   }
 }
