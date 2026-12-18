@@ -5,13 +5,14 @@ let BAND_HEIGHT = 16
 /// one column of a band's accumulator, one lane per row
 typealias Band = SIMD16<Float>
 
-/// A path's flattened lines, clipped into bands and packed CSR-style: band `b` owns
-/// `lines[offsets[b]..<offsets[b + 1]]`. A line crossing a band boundary is stored once per
-/// band it touches, already cut to that band, so a band render never looks outside its own rows.
-struct BandedLines: Sendable {
-  var lines: [Line]
+/// A path's flattened lines, clipped into bands and packed CSR-style inside a worker's frame arena:
+/// band `b` owns `lines[offsets[b]..<offsets[b + 1]]`. A line crossing a band boundary is stored
+/// once per band it touches, already cut to that band, so a band render never looks outside its
+/// own rows.
+struct BandedLines: @unchecked Sendable, BitwiseCopyable {
+  var lines: UnsafeBufferPointer<Line>
   /// `bandCount + 1` long
-  var offsets: [Int]
+  var offsets: UnsafeBufferPointer<Int>
 
   @inline(__always)
   func range(inBand band: Int) -> Range<Int> {
@@ -20,10 +21,15 @@ struct BandedLines: Sendable {
 }
 
 /// Everything a band needs from one draw op.
-private struct BandJob {
-  let source: PixelF
-  let fillRule: FillRule
-  let lines: BandedLines
+private struct BandJob: @unchecked Sendable, BitwiseCopyable {
+  var source: PixelF
+  var fillRule: FillRule
+  var lines: BandedLines
+}
+
+private struct BandPiece: BitwiseCopyable {
+  var band: Int
+  var line: Line
 }
 
 /// floor division, so a line above the canvas bins into a negative band instead of band 0
@@ -34,50 +40,70 @@ private func bandIndex(_ y: Int) -> Int {
 }
 
 /// Cuts `lines` into bands, dropping whatever falls outside the canvas vertically.
-func bandLines(_ lines: consuming [Line], height: Int) -> BandedLines {
+/// Output slices live in `frameArena`; temporary buffers are reclaimed via `scratchArena.withScope`.
+private func bandLines(
+  _ lines: Span<Line>,
+  height: Int,
+  frameArena: inout BumpAllocator,
+  scratchArena: inout BumpAllocator
+) -> BandedLines {
   let bandCount = (height + BAND_HEIGHT - 1) / BAND_HEIGHT
 
-  // one pass to cut and tally, so the counts can never disagree with what gets placed
-  var counts = [Int](repeating: 0, count: bandCount)
-  var pieces: [(band: Int, line: Line)] = []
-  pieces.reserveCapacity(lines.count * 2)
+  return scratchArena.withScope { scratch in
+    // one pass to cut and tally, so the counts can never disagree with what gets placed
+    let counts = scratch.allocateZeroed(Int.self, count: bandCount)
+    var pieces = BumpArray<BandPiece>(capacity: max(lines.count * 2, 16), in: &scratch)
 
-  for line in lines {
-    let (y0, y1) = line.yBounds
-    let first = max(bandIndex(y0), 0)
-    let last = min(bandIndex(y1), bandCount - 1)
-    guard first <= last else { continue }
+    for i in lines.indices {
+      let line = lines[unchecked: i]
+      let (y0, y1) = line.yBounds
+      let first = max(bandIndex(y0), 0)
+      let last = min(bandIndex(y1), bandCount - 1)
+      guard first <= last else { continue }
 
-    let invDy = 1 / (line.end.y - line.start.y)
-    for band in first...last {
-      guard
-        let piece = line.clipY(
-          from: Float(band * BAND_HEIGHT), to: Float((band + 1) * BAND_HEIGHT), invDy: invDy)
-      else { continue }
+      let invDy = 1 / (line.end.y - line.start.y)
+      for band in first...last {
+        guard
+          let piece = line.clipY(
+            from: Float(band * BAND_HEIGHT), to: Float((band + 1) * BAND_HEIGHT), invDy: invDy)
+        else { continue }
 
-      counts[band] += 1
-      pieces.append((band: band, line: piece))
+        counts[band] += 1
+        pieces.append(BandPiece(band: band, line: piece), in: &scratch)
+      }
     }
-  }
 
-  var offsets = [Int](repeating: 0, count: bandCount + 1)
-  var running = 0
-  for band in 0..<bandCount {
-    offsets[band] = running
-    running += counts[band]
-  }
-  offsets[bandCount] = running
-
-  var cursor = Array(offsets.prefix(bandCount))
-  let packed = [Line](unsafeUninitializedCapacity: running) { out, initializedCount in
-    initializedCount = running
-    for piece in pieces {
-      out.initializeElement(at: cursor[piece.band], to: piece.line)
-      cursor[piece.band] += 1
+    let offsets = frameArena.allocate(Int.self, count: bandCount + 1)
+    var running = 0
+    for band in 0..<bandCount {
+      offsets[band] = running
+      running += counts[band]
     }
-  }
+    offsets[bandCount] = running
 
-  return BandedLines(lines: packed, offsets: offsets)
+    let packed = frameArena.allocate(Line.self, count: running)
+    if running > 0 {
+      let cursor = scratch.allocate(Int.self, count: bandCount)
+      cursor.baseAddress!.initialize(from: offsets.baseAddress!, count: bandCount)
+      let pSpan = pieces.span
+      for i in pSpan.indices {
+        let piece = pSpan[unchecked: i]
+        let pos = cursor[piece.band]
+        packed[pos] = piece.line
+        cursor[piece.band] = pos + 1
+      }
+    }
+
+    return BandedLines(
+      lines: UnsafeBufferPointer(packed),
+      offsets: UnsafeBufferPointer(offsets)
+    )
+  }
+}
+
+private struct BandedWorkerArenas: ~Copyable {
+  var frame = BumpAllocator(initialChunkBytes: 256 * 1024)
+  var scratch = BumpAllocator(initialChunkBytes: 64 * 1024)
 }
 
 /// Scanline coverage, but with the screen cut into 16-row bands.
@@ -92,8 +118,16 @@ func bandLines(_ lines: consuming [Line], height: Int) -> BandedLines {
 final class BandedScanlineRenderer: @unchecked Sendable {
   let coreCount: Int
 
+  private var workers: UnsafeMutableBufferPointer<BandedWorkerArenas>
+  private var jobArena = BumpAllocator(initialChunkBytes: 64 * 1024)
+
   init(threads: Int) {
-    coreCount = threads
+    let t = max(1, threads)
+    coreCount = t
+    workers = .allocate(capacity: t)
+    for i in 0..<t {
+      (workers.baseAddress! + i).initialize(to: BandedWorkerArenas())
+    }
   }
 
   /// per worker, `fill` then `coverage`, `scratchWidth` columns each. Reused across bands and
@@ -102,6 +136,8 @@ final class BandedScanlineRenderer: @unchecked Sendable {
   private var scratchWidth = 0
 
   deinit {
+    workers.deinitialize()
+    workers.deallocate()
     for buffer in scratch {
       buffer.deallocate()
     }
@@ -131,24 +167,40 @@ final class BandedScanlineRenderer: @unchecked Sendable {
     guard width > 0, height > 0, ops.count > 0 else { return }
     ensureScratch(width: width)
 
-    let bandCount = (height + BAND_HEIGHT - 1) / BAND_HEIGHT
-
-    // flatten and bin every op in parallel
-    let banded = (0..<ops.count).parallelMap(threads: coreCount) { i, _ in
-      let lines = ops[unchecked: i].path.breakIntoLines(transform: ops[unchecked: i].transform)
-      return bandLines(lines, height: height)
+    for t in 0..<coreCount {
+      workers[t].frame.reset()
     }
+    jobArena.reset()
 
-    // flatten the draw list into plain data, so the band workers never reach back into the ops
-    // span and never touch a refcount
-    let jobs = (0..<ops.count).map { i in
-      BandJob(
-        source: ops[unchecked: i].color.pixel,
-        fillRule: ops[unchecked: i].fillRule,
-        lines: banded[i])
+    let bandCount = (height + BAND_HEIGHT - 1) / BAND_HEIGHT
+    let jobs = jobArena.allocate(BandJob.self, count: ops.count)
+
+    // flatten and bin every op in parallel straight into per-worker frame arenas (zero heap allocs)
+    do {
+      nonisolated(unsafe) let workersPtr = workers.baseAddress!
+      nonisolated(unsafe) let jobsBuf = jobs
+      parallelFor(count: ops.count, threads: coreCount) { i, thread in
+        workersPtr[thread].scratch.reset()
+        let lines = workersPtr[thread].scratch.buildArray(Line.self, capacity: 256) { writer in
+          ops[unchecked: i].path.writeLines(
+            transform: ops[unchecked: i].transform,
+            tolerance: defaultFlattenTolerance,
+            into: &writer)
+        }
+        let banded = bandLines(
+          lines.span,
+          height: height,
+          frameArena: &workersPtr[thread].frame,
+          scratchArena: &workersPtr[thread].scratch)
+        jobsBuf[i] = BandJob(
+          source: ops[unchecked: i].color.pixel,
+          fillRule: ops[unchecked: i].fillRule,
+          lines: banded)
+      }
     }
 
     nonisolated(unsafe) let scratch = scratch
+    nonisolated(unsafe) let jobsRO = UnsafeBufferPointer(jobs)
     pixels.withUnsafeMutableBufferPointer { buffer in
       nonisolated(unsafe) let pixels = buffer.baseAddress!
 
@@ -163,11 +215,9 @@ final class BandedScanlineRenderer: @unchecked Sendable {
         let fill = base
         let coverage = base + self.scratchWidth
 
-        // by index, not `for job in jobs`: binding an element copies it, and a `BandedLines`
-        // holds two arrays, so each copy is an atomic retain/release pair — on every worker,
-        // once per op per band. Subscripting borrows in place instead.
-        for j in jobs.indices {
-          let range = jobs[j].lines.range(inBand: band)
+        for j in 0..<jobsRO.count {
+          let job = jobsRO[j]
+          let range = job.lines.range(inBand: band)
           guard !range.isEmpty else { continue }
 
           var dirtyStart = width
@@ -176,7 +226,7 @@ final class BandedScanlineRenderer: @unchecked Sendable {
           var overflowsRight = false
 
           accumulate(
-            lines: jobs[j].lines.lines, range: range,
+            lines: job.lines.lines.span.extracting(range),
             bandTop: bandTop, rowCount: rowCount, width: width,
             fill: fill, coverage: coverage, dirtyStart: &dirtyStart, dirtyEnd: &dirtyEnd,
             background: &background, overflowsRight: &overflowsRight)
@@ -191,7 +241,7 @@ final class BandedScanlineRenderer: @unchecked Sendable {
           resolve(
             fill: fill, coverage: coverage, from: dirtyStart, to: dirtyEnd,
             bandTop: bandTop, rowCount: rowCount, stride: stride,
-            source: jobs[j].source, fillRule: jobs[j].fillRule, background: background,
+            source: job.source, fillRule: job.fillRule, background: background,
             pixels: pixels)
 
           // hand the scratch back zeroed for the next op, over just the columns touched
@@ -209,10 +259,7 @@ final class BandedScanlineRenderer: @unchecked Sendable {
 /// accumulator: row `y` lands in lane `y - bandTop`.
 @inline(__always)
 private func accumulate(
-  // borrowing, so passing the array in costs no retain; the span is built inside, where it
-  // cannot outlive the borrow
-  lines: borrowing [Line],
-  range: Range<Int>,
+  lines: Span<Line>,
   bandTop: Int,
   rowCount: Int,
   width: Int,
@@ -223,7 +270,6 @@ private func accumulate(
   background: inout Band,
   overflowsRight: inout Bool
 ) {
-  let lines = lines.span.extracting(range)
 
   for i in lines.indices {
     let line = lines[unchecked: i]

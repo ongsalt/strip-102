@@ -98,27 +98,43 @@ public func fillScanline(
   height: Int,
   stride: Int? = nil
 ) {
+  var arena = BumpAllocator()
+  fillScanline(
+    path: path, color: color, transform: transform, fillRule: fillRule,
+    pixels: &pixels, width: width, height: height, stride: stride, arena: &arena)
+}
+
+func fillScanline(
+  path: borrowing Path,
+  color: borrowing Color,
+  transform: Affine = .identity,
+  fillRule: FillRule = .nonZero,
+  pixels: inout MutableSpan<Pixel>,
+  width: Int,
+  height: Int,
+  stride: Int? = nil,
+  arena: inout BumpAllocator
+) {
   let stride = stride ?? width
   precondition(
     stride >= width && (height == 0 || pixels.count >= (height - 1) * stride + width),
     "pixel buffer smaller than the image")
   guard width > 0, height > 0 else { return }
 
-  let lines = path.breakIntoLines(transform: transform)
-  guard !lines.isEmpty else { return }
+  let saved = arena.mark()
+  defer { arena.rewind(to: saved) }
 
-  var linesByStartY: [Int: [Int]] = [:]
-  var linesByEndY: [Int: [Int]] = [:]
+  let lines = arena.buildArray(Line.self, capacity: 256) { writer in
+    path.writeLines(transform: transform, tolerance: defaultFlattenTolerance, into: &writer)
+  }
+  guard !lines.isEmpty else { return }
 
   var minY = Int.max
   var maxY = Int.min
-
-  for (index, line) in lines.enumerated() {
-    let (y1, y2) = line.yBounds
-    minY = min(y1, minY)
-    maxY = max(y2, maxY)
-    linesByStartY[y1, default: []].append(index)
-    linesByEndY[y2, default: []].append(index)
+  for i in lines.indices {
+    let (y1, y2) = lines[unchecked: i].yBounds
+    if y1 < minY { minY = y1 }
+    if y2 > maxY { maxY = y2 }
   }
 
   // a path may sit partly outside the image; the tables and the row slice are only valid inside it
@@ -126,15 +142,59 @@ public func fillScanline(
   maxY = min(maxY, height - 1)
   guard minY <= maxY else { return }
 
+  let rowSpan = maxY - minY + 1
+  let startCounts = arena.allocateZeroed(Int.self, count: rowSpan)
+  let endCounts = arena.allocateZeroed(Int.self, count: rowSpan)
+
+  for i in lines.indices {
+    let (y1, y2) = lines[unchecked: i].yBounds
+    if y1 >= minY && y1 <= maxY { startCounts[y1 - minY] += 1 }
+    if y2 >= minY && y2 <= maxY { endCounts[y2 - minY] += 1 }
+  }
+
+  let startOffsets = arena.allocate(Int.self, count: rowSpan + 1)
+  let endOffsets = arena.allocate(Int.self, count: rowSpan + 1)
+  var sRun = 0
+  var eRun = 0
+  for r in 0..<rowSpan {
+    startOffsets[r] = sRun
+    sRun += startCounts[r]
+    startCounts[r] = startOffsets[r]
+    endOffsets[r] = eRun
+    eRun += endCounts[r]
+    endCounts[r] = endOffsets[r]
+  }
+  startOffsets[rowSpan] = sRun
+  endOffsets[rowSpan] = eRun
+
+  let startIndices = arena.allocate(Int.self, count: sRun)
+  let endIndices = arena.allocate(Int.self, count: eRun)
+  for i in lines.indices {
+    let (y1, y2) = lines[unchecked: i].yBounds
+    if y1 >= minY && y1 <= maxY {
+      let r = y1 - minY
+      startIndices[startCounts[r]] = i
+      startCounts[r] += 1
+    }
+    if y2 >= minY && y2 <= maxY {
+      let r = y2 - minY
+      endIndices[endCounts[r]] = i
+      endCounts[r] += 1
+    }
+  }
+
   let w = width
 
-  // sorted (by x) indices into `lines`
-  var activeSegments: [Int] = []
+  // per-line flag so dropping ending segments is O(active) without allocating a Set
+  let isEnding = arena.allocateZeroed(UInt8.self, count: lines.count)
 
   // fill of the current pixel
-  var fillTable = [Float](repeating: 0, count: w)
+  let fillTable = arena.allocateZeroed(Float.self, count: w)
   // fill of everything after the current pixel
-  var coverageTable = [Float](repeating: 0, count: w)
+  let coverageTable = arena.allocateZeroed(Float.self, count: w)
+
+  // sorted (by x) indices into `lines` — allocated last so it can grow in-place at chunk tip
+  var activeSegments = BumpArray<Int>(capacity: 64, in: &arena)
 
   // premultiply once per fill, not once per pixel
   let source = color.pixel
@@ -147,11 +207,15 @@ public func fillScanline(
   var dirtyEnd = -1
 
   for y in minY...maxY {
-    // update active segment list, sorted by x
-    if let starting = linesByStartY[y] {
-      activeSegments.append(contentsOf: starting)
+    let rowIdx = y - minY
+    let s0 = startOffsets[rowIdx]
+    let s1 = startOffsets[rowIdx + 1]
+    if s0 < s1 {
+      for k in s0..<s1 {
+        activeSegments.append(startIndices[k], in: &arena)
+      }
       // its nearly sorted btw
-      activeSegments.sort { lines[$0].minX < lines[$1].minX }
+      activeSegments.sort { lines[unchecked: $0].minX < lines[unchecked: $1].minX }
     }
 
     var rowStart = w
@@ -159,18 +223,18 @@ public func fillScanline(
     let shouldSkip = activeSegments.isEmpty
 
     if !shouldSkip {
-      var fill = fillTable.mutableSpan
-      var coverage = coverageTable.mutableSpan
       if dirtyStart <= dirtyEnd {
         for x in dirtyStart...dirtyEnd {
-          fill[unchecked: x] = 0
-          coverage[unchecked: x] = 0
+          fillTable[x] = 0
+          coverageTable[x] = 0
         }
       }
 
-      for lineIndex in activeSegments {
+      for aIdx in activeSegments.indices {
+        let lineIndex = activeSegments[unchecked: aIdx]
         // clip it to the y-strip
-        guard let strip = lines[lineIndex].clipY(from: Float(y), to: Float(y + 1)) else {
+        guard let strip = lines[unchecked: lineIndex].clipY(from: Float(y), to: Float(y + 1))
+        else {
           continue
         }
 
@@ -187,24 +251,32 @@ public func fillScanline(
             continue
           }
 
-          // print("[\(x) \(y)] \(cell)")
           let dy = cell.end.y - cell.start.y
           let xMid = (cell.start.x + cell.end.x) / 2 - Float(x)
 
           // x is clamped to 0..<w and the tables are w long
-          coverage[unchecked: x] += dy
+          coverageTable[x] += dy
           // trapezoid, see https://www.youtube.com/watch?v=B9bztU1sTFA
-          fill[unchecked: x] += dy * (1 - xMid)
-
-          // print(" > coverage:\(coverage[x]) fill:\(fill[x])")
+          fillTable[x] += dy * (1 - xMid)
         }
       }
     }
 
     // drop the segments that end on this row
-    if let ending = linesByEndY[y] {
-      let done = Set(ending)
-      activeSegments.removeAll { done.contains($0) }
+    let e0 = endOffsets[rowIdx]
+    let e1 = endOffsets[rowIdx + 1]
+    if e0 < e1 {
+      for k in e0..<e1 { isEnding[endIndices[k]] = 1 }
+      var writeIdx = 0
+      for readIdx in activeSegments.indices {
+        let seg = activeSegments[unchecked: readIdx]
+        if isEnding[seg] == 0 {
+          activeSegments[unchecked: writeIdx] = seg
+          writeIdx += 1
+        }
+      }
+      activeSegments.truncate(to: writeIdx)
+      for k in e0..<e1 { isEnding[endIndices[k]] = 0 }
     }
 
     guard !shouldSkip, rowStart <= rowEnd else { continue }
@@ -215,14 +287,12 @@ public func fillScanline(
     dirtyEnd = rowEnd
 
     // resolve pass
-    let fill = fillTable.span
-    let coverage = coverageTable.span
     var acc: Float = 0
 
     for x in rowStart...rowEnd {
       // rowStart/rowEnd came from clamped line bounds, so they are inside the tables
-      let winding = acc + fill[unchecked: x]
-      acc += coverage[unchecked: x]
+      let winding = acc + fillTable[x]
+      acc += coverageTable[x]
 
       let opacity =
         switch fillRule {

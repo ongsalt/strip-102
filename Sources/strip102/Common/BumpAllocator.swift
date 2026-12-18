@@ -520,6 +520,13 @@ struct BumpArray<Element: BitwiseCopyable>: BitwiseCopyable {
     count = 0
   }
 
+  /// Shrinks `count` to `newCount` without releasing backing capacity.
+  @inline(__always)
+  mutating func truncate(to newCount: Int) {
+    precondition(newCount >= 0 && newCount <= count, "truncate count out of bounds")
+    count = newCount
+  }
+
   /// Borrows `arena` for the duration of `body` so `self` can be passed to any API accepting
   /// `inout some Writer<Element> & ~Copyable`.
   @inline(__always)

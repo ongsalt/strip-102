@@ -1,4 +1,4 @@
-public enum FillRule: Sendable, Equatable {
+public enum FillRule: Sendable, Equatable, BitwiseCopyable {
   case nonZero
   case evenOdd
 }
@@ -37,7 +37,7 @@ public struct Recording: Sendable {
 // MARK: - Renderer
 
 private enum RasterizerBackend: ~Copyable {
-  case scanline
+  case scanline(BumpAllocator)
   case sparseStrip(SparseStripCache)
   case bandedScanline(BandedScanlineRenderer)
   case sbir(SBIRRenderer)
@@ -50,8 +50,7 @@ private enum RasterizerBackend: ~Copyable {
     stride: Int
   ) {
     switch consume self {
-    case .scanline:
-      self = .scanline
+    case .scanline(var arena):
       for i in ops.indices {
         fillScanline(
           path: ops[unchecked: i].path,
@@ -61,8 +60,10 @@ private enum RasterizerBackend: ~Copyable {
           pixels: &pixels,
           width: width,
           height: height,
-          stride: stride)
+          stride: stride,
+          arena: &arena)
       }
+      self = .scanline(arena)
     case .sparseStrip(var cache):
       fillSparseStrips(
         ops: ops, into: &pixels, width: width, height: height, stride: stride, cache: &cache)
@@ -91,7 +92,7 @@ public final class Renderer {
     self.fillAlgorithm = fillAlgorithm
     self.backend =
       switch fillAlgorithm {
-      case .scanline: .scanline
+      case .scanline: .scanline(BumpAllocator())
       case .sparseStrip: .sparseStrip(SparseStripCache(threads: threadCount))
       case .bandedScanline: .bandedScanline(BandedScanlineRenderer(threads: threadCount))
       case .sbir: .sbir(SBIRRenderer(threads: threadCount))

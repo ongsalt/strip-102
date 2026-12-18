@@ -182,7 +182,7 @@ private func renderWith(
   }
 }
 
-@Test func sparseStripTigerMatchesReferenceAcrossFrames() throws {
+@Test func allAlgorithmsMatchReferenceAcrossReusedFrames() throws {
   let svg = try SVG(contentsOfFile: "tiger.svg")
   let width = Int(svg.width.rounded(.up))
   let height = Int(svg.height.rounded(.up))
@@ -192,14 +192,17 @@ private func renderWith(
   }
 
   let ref = svg.rasterize(scale: 1.0, algorithm: .bandedScanline, threads: 4)
-  let renderer = Renderer(fillAlgorithm: .sparseStrip, threads: 4)
-  var surface = Surface(width: width, height: height)
+  for algo in FillAlgorithm.allCases {
+    let renderer = Renderer(fillAlgorithm: algo, threads: 4)
+    var surface = Surface(width: width, height: height)
 
-  // Render multiple frames through the same Renderer to verify arena reuse & reset
-  for frame in 0..<3 {
-    surface.clear()
-    renderer.render(rec, into: &surface)
-    let (maxD, meanD) = maxChannelDiff(ref, surface)
-    #expect(meanD < 0.35, "frame=\(frame) meanD=\(meanD) maxD=\(maxD)")
+    // Render multiple frames through the same Renderer to verify arena reuse & reset
+    let frames = algo == .scanline ? 2 : 3
+    for frame in 0..<frames {
+      surface.clear()
+      renderer.render(rec, into: &surface)
+      let (maxD, meanD) = maxChannelDiff(ref, surface)
+      #expect(meanD < 0.35, "algo=\(algo) frame=\(frame) meanD=\(meanD) maxD=\(maxD)")
+    }
   }
 }

@@ -51,13 +51,13 @@ private func fastCeilPositive(_ x: Float) -> Int {
 
 // MARK: - Symbolic Geometry & Metadata
 
-private enum SymbolicPrimKind: UInt8 {
+private enum SymbolicPrimKind: UInt8, BitwiseCopyable {
   case line = 0
   case quad = 1
   case cubic = 2
 }
 
-private struct SymbolicPrim {
+private struct SymbolicPrim: BitwiseCopyable {
   var p0: Point
   var p1: Point
   var p2: Point
@@ -79,152 +79,63 @@ private struct SymbolicPrim {
   }
 }
 
-private struct OpMeta {
+private struct OpMeta: BitwiseCopyable {
   var sR: Float = 0
   var sG: Float = 0
   var sB: Float = 0
   var negSA: Float = 0
   var packedSolid: Pixel = .zero
-  var primStart: Int32 = 0
+  var prims: UnsafePointer<SymbolicPrim>? = nil
+  /// Non-nil when this op built a local per-wy CSR (`rowSpan + 1` offsets into `rowPrims`).
+  var rowOffsets: UnsafePointer<Int32>? = nil
+  var rowPrims: UnsafePointer<Int32>? = nil
   var primCount: Int32 = 0
   var wyMin: Int32 = 0
   var wyMax: Int32 = -1
   var opXMax: Float = 0
-  /// >= 0 when this op built a local per-wy CSR in its owning Stage1Arena
-  var rowOffsetsStart: Int32 = -1
-  var worker: UInt16 = 0
   var fillRule: FillRule = .nonZero
   var isOpaque: Bool = false
 }
 
 /// One DrawOp's footprint inside a single 512x4 Wide Tile.
-private struct TileOpEntry {
+private struct TileOpEntry: BitwiseCopyable {
   var wLeft: SIMD4<Int32>
   var footprintMask: UInt64
+  var primRefs: UnsafePointer<Int32>?
   var opIndex: Int32
-  var primOffset: Int32
   var primCount: Int32
 }
 
-// MARK: - Growable Raw Buffers (Zero ARC, Zero Re-Zeroing on Reuse)
+private struct WxPrimItem: BitwiseCopyable {
+  var primIdx: Int32
+  var wx0: Int
+  var wx1: Int
+}
 
-private struct RawArena<Element> {
-  var ptr: UnsafeMutablePointer<Element>
-  var count: Int = 0
-  var capacity: Int
-
-  init(capacity: Int = 1024) {
-    let cap = max(capacity, 16)
-    self.ptr = .allocate(capacity: cap)
-    self.capacity = cap
-  }
-
-  mutating func deallocate() {
-    ptr.deallocate()
-    capacity = 0
-    count = 0
-  }
-
-  @inline(__always)
-  mutating func reset() {
-    count = 0
-  }
-
-  @inline(never)
-  mutating func grow(toAtLeast needed: Int) {
-    var newCap = max(capacity * 2, 16)
-    while newCap < needed { newCap *= 2 }
-    let newPtr = UnsafeMutablePointer<Element>.allocate(capacity: newCap)
-    if count > 0 {
-      newPtr.moveInitialize(from: ptr, count: count)
-    }
-    ptr.deallocate()
-    ptr = newPtr
-    capacity = newCap
-  }
-
-  @inline(__always)
-  mutating func append(_ value: Element) {
-    if count >= capacity {
-      grow(toAtLeast: count + 1)
-    }
-    (ptr + count).initialize(to: value)
-    count += 1
-  }
-
-  @inline(__always)
-  mutating func reserveRange(_ length: Int) -> Int {
-    let start = count
-    let end = start + length
-    if end > capacity {
-      grow(toAtLeast: end)
-    }
-    count = end
-    return start
-  }
+private struct RowEntryItem: BitwiseCopyable {
+  var wx: Int
+  var entry: TileOpEntry
 }
 
 // MARK: - Per-Thread Stage 1 & Stage 2 Arenas
 
-private struct Stage1WorkerArena {
-  var prims = RawArena<SymbolicPrim>(capacity: 4096)
-  var rowOffsets = RawArena<Int32>(capacity: 2048)
-  var rowPrims = RawArena<Int32>(capacity: 8192)
-  var rowCountsScratch = RawArena<Int32>(capacity: 512)
+private struct Stage1WorkerArena: ~Copyable {
+  var frame = BumpAllocator(initialChunkBytes: 256 * 1024)
+  var scratch = BumpAllocator(initialChunkBytes: 16 * 1024)
 
   mutating func reset() {
-    prims.reset()
-    rowOffsets.reset()
-    rowPrims.reset()
-  }
-
-  mutating func deallocate() {
-    prims.deallocate()
-    rowOffsets.deallocate()
-    rowPrims.deallocate()
-    rowCountsScratch.deallocate()
+    frame.reset()
+    scratch.reset()
   }
 }
 
-private struct BinBandArena {
-  var entries = RawArena<TileOpEntry>(capacity: 4096)
-  var primRefs = RawArena<Int32>(capacity: 8192)
-  /// Per-wide-tile-in-band slice `(entryStart, entryCount)` stored for each wide tile owned by band
-  var tileSlices = RawArena<SIMD2<Int32>>(capacity: 512)
-  /// Active op indices overlapping `[wyStart, wyEnd)` so inner row loop skips out-of-band ops
-  var bandOps = RawArena<Int32>(capacity: 512)
-  /// Temporary per-wx scratch during multi-wide-tile binning
-  var wxPrimScratch = RawArena<(absIdx: Int32, wx0: Int, wx1: Int)>(capacity: 256)
-  var wxCounts = RawArena<Int32>(capacity: 32)
-  var wxOffsets = RawArena<Int32>(capacity: 32)
-  var wxMinBlock = RawArena<Int32>(capacity: 32)
-  var wxMaxBlock = RawArena<Int32>(capacity: 32)
-  var wLeftDiff = RawArena<SIMD4<Int32>>(capacity: 32)
-  var wxTileEntryCounts = RawArena<Int>(capacity: 32)
-  var wxCursors = RawArena<Int>(capacity: 32)
-  var rowEntries = RawArena<(Int, TileOpEntry)>(capacity: 512)
+private struct BinBandArena: ~Copyable {
+  var frame = BumpAllocator(initialChunkBytes: 256 * 1024)
+  var scratch = BumpAllocator(initialChunkBytes: 64 * 1024)
 
   mutating func reset() {
-    entries.reset()
-    primRefs.reset()
-    tileSlices.reset()
-    bandOps.reset()
-  }
-
-  mutating func deallocate() {
-    entries.deallocate()
-    primRefs.deallocate()
-    tileSlices.deallocate()
-    bandOps.deallocate()
-    wxPrimScratch.deallocate()
-    wxCounts.deallocate()
-    wxOffsets.deallocate()
-    wxMinBlock.deallocate()
-    wxMaxBlock.deallocate()
-    wLeftDiff.deallocate()
-    wxTileEntryCounts.deallocate()
-    wxCursors.deallocate()
-    rowEntries.deallocate()
+    frame.reset()
+    scratch.reset()
   }
 }
 
@@ -258,8 +169,7 @@ final class SBIRRenderer: @unchecked Sendable {
   private var stage1Workers: UnsafeMutableBufferPointer<Stage1WorkerArena>
   private var binBands: UnsafeMutableBufferPointer<BinBandArena>
   private var tileWorkers: UnsafeMutableBufferPointer<TileWorkerScratch>
-  private var opMetas = RawArena<OpMeta>(capacity: 512)
-  private var tileDirectory = RawArena<SIMD2<Int32>>(capacity: 1024)
+  private var frameArena = BumpAllocator(initialChunkBytes: 64 * 1024)
 
   init(threads: Int) {
     let t = max(1, threads)
@@ -282,16 +192,14 @@ final class SBIRRenderer: @unchecked Sendable {
   }
 
   deinit {
+    stage1Workers.deinitialize()
+    stage1Workers.deallocate()
+    binBands.deinitialize()
+    binBands.deallocate()
     for i in 0..<coreCount {
-      stage1Workers[i].deallocate()
-      binBands[i].deallocate()
       tileWorkers[i].deallocate()
     }
-    stage1Workers.deallocate()
-    binBands.deallocate()
     tileWorkers.deallocate()
-    opMetas.deallocate()
-    tileDirectory.deallocate()
   }
 
   func rasterize(
@@ -312,19 +220,18 @@ final class SBIRRenderer: @unchecked Sendable {
       stage1Workers[t].reset()
       binBands[t].reset()
     }
-    opMetas.reset()
-    _ = opMetas.reserveRange(opCount)
-    tileDirectory.reset()
-    _ = tileDirectory.reserveRange(totalWideTiles)
+    frameArena.reset()
+    let opMetas = frameArena.allocate(OpMeta.self, count: opCount)
+    let tileDirectory = frameArena.allocate(
+      UnsafeBufferPointer<TileOpEntry>.self, count: totalWideTiles)
 
     nonisolated(unsafe) let s1Base = stage1Workers.baseAddress!
-    nonisolated(unsafe) let metasPtr = opMetas.ptr
+    nonisolated(unsafe) let metasPtr = opMetas.baseAddress!
 
     // Stage 1: Symbolic curve ingestion, offscreen/left-homotopy culling & Wang step bounding
     parallelFor(count: opCount, threads: coreCount) { i, thread in
       ingestOp(
         ops[unchecked: i],
-        workerIndex: thread,
         arena: &s1Base[thread],
         width: width,
         height: height,
@@ -337,7 +244,7 @@ final class SBIRRenderer: @unchecked Sendable {
     let bandThreads = max(1, min(coreCount, wideTileYCount))
     let rowsPerBand = (wideTileYCount + bandThreads - 1) / bandThreads
     nonisolated(unsafe) let bandsBase = binBands.baseAddress!
-    nonisolated(unsafe) let dirPtr = tileDirectory.ptr
+    nonisolated(unsafe) let dirPtr = tileDirectory.baseAddress!
 
     parallelFor(count: bandThreads, threads: bandThreads) { band, _ in
       let wyStart = band * rowsPerBand
@@ -347,10 +254,8 @@ final class SBIRRenderer: @unchecked Sendable {
       binRowBand(
         wyStart: wyStart,
         wyEnd: wyEnd,
-        bandIndex: band,
         opCount: opCount,
         opMetas: metasPtr,
-        stage1Workers: s1Base,
         wideTileXCount: wideTileXCount,
         arena: &bandsBase[band],
         tileDirectory: dirPtr
@@ -362,22 +267,16 @@ final class SBIRRenderer: @unchecked Sendable {
     pixels.withUnsafeMutableBufferPointer { pixBuf in
       nonisolated(unsafe) let pixPtr = pixBuf.baseAddress!
       parallelFor(count: totalWideTiles, threads: coreCount) { wtIndex, thread in
-        let dir = dirPtr[wtIndex]
-        let bandIdx = Int(dir.x)
-        let localIdx = Int(dir.y)
-        let slice = bandsBase[bandIdx].tileSlices.ptr[localIdx]
-        guard slice.y > 0 else { return }
+        let entries = dirPtr[wtIndex]
+        guard !entries.isEmpty else { return }
 
         let wx = wtIndex % wideTileXCount
         let wy = wtIndex / wideTileXCount
         executeWideTileFTB(
           wx: wx,
           wy: wy,
-          entryStart: Int(slice.x),
-          entryCount: Int(slice.y),
-          bandArena: &bandsBase[bandIdx],
+          entries: entries,
           opMetas: metasPtr,
-          stage1Workers: s1Base,
           scratch: &twBase[thread],
           pixels: pixPtr,
           width: width,
@@ -433,7 +332,8 @@ private func appendLinePrim(
   fWidth: Float,
   fHeight: Float,
   bounds: inout IngestBounds,
-  prims: inout RawArena<SymbolicPrim>
+  prims: inout BumpArray<SymbolicPrim>,
+  arena: inout BumpAllocator
 ) {
   let dy = b.y - a.y
   guard abs(dy) >= 1e-7 else { return }
@@ -452,7 +352,8 @@ private func appendLinePrim(
       p0: a, p1: b, p2: .zero, p3: .zero,
       xMin: x0, xMax: x1, yMin: y0, yMax: y1,
       steps: 1, kind: .line
-    ))
+    ),
+    in: &arena)
 }
 
 @inline(__always)
@@ -463,7 +364,8 @@ private func appendQuadPrim(
   fWidth: Float,
   fHeight: Float,
   bounds: inout IngestBounds,
-  prims: inout RawArena<SymbolicPrim>
+  prims: inout BumpArray<SymbolicPrim>,
+  arena: inout BumpAllocator
 ) {
   var stack: [32 of (Point, Point, Point, Int)] = .init(repeating: (.zero, .zero, .zero, 0))
   stack[0] = (q0, q1, q2, 0)
@@ -481,14 +383,16 @@ private func appendQuadPrim(
     let x1 = max(p0.x, max(p1.x, p2.x))
 
     if x1 <= 0 {
-      appendLinePrim(p0, p2, fWidth: fWidth, fHeight: fHeight, bounds: &bounds, prims: &prims)
+      appendLinePrim(
+        p0, p2, fWidth: fWidth, fHeight: fHeight, bounds: &bounds, prims: &prims, arena: &arena)
       continue
     }
 
     let dd = p0 - 2.0 * p1 + p2
     let d2 = dd.lengthSquared
     if d2 <= 0.04 {
-      appendLinePrim(p0, p2, fWidth: fWidth, fHeight: fHeight, bounds: &bounds, prims: &prims)
+      appendLinePrim(
+        p0, p2, fWidth: fWidth, fHeight: fHeight, bounds: &bounds, prims: &prims, arena: &arena)
       continue
     }
 
@@ -511,7 +415,8 @@ private func appendQuadPrim(
         p0: p0, p1: p1, p2: p2, p3: .zero,
         xMin: x0, xMax: x1, yMin: y0, yMax: y1,
         steps: UInt16(n), kind: .quad
-      ))
+      ),
+      in: &arena)
   }
 }
 
@@ -524,7 +429,8 @@ private func appendCubicPrim(
   fWidth: Float,
   fHeight: Float,
   bounds: inout IngestBounds,
-  prims: inout RawArena<SymbolicPrim>
+  prims: inout BumpArray<SymbolicPrim>,
+  arena: inout BumpAllocator
 ) {
   var stack: [32 of (Point, Point, Point, Point, Int)] = .init(
     repeating: (.zero, .zero, .zero, .zero, 0))
@@ -543,7 +449,8 @@ private func appendCubicPrim(
     let x1 = max(max(p0.x, p1.x), max(p2.x, p3.x))
 
     if x1 <= 0 {
-      appendLinePrim(p0, p3, fWidth: fWidth, fHeight: fHeight, bounds: &bounds, prims: &prims)
+      appendLinePrim(
+        p0, p3, fWidth: fWidth, fHeight: fHeight, bounds: &bounds, prims: &prims, arena: &arena)
       continue
     }
 
@@ -552,7 +459,8 @@ private func appendCubicPrim(
     let maxD2 = max(d1.lengthSquared, d2.lengthSquared)
     // Wang flatness at tol = 0.05px -> (3/(4*0.05))^2 = 225 => maxD2 <= 1/225 = 0.004444
     if maxD2 <= 0.00444444 {
-      appendLinePrim(p0, p3, fWidth: fWidth, fHeight: fHeight, bounds: &bounds, prims: &prims)
+      appendLinePrim(
+        p0, p3, fWidth: fWidth, fHeight: fHeight, bounds: &bounds, prims: &prims, arena: &arena)
       continue
     }
 
@@ -579,7 +487,8 @@ private func appendCubicPrim(
         p0: p0, p1: p1, p2: p2, p3: p3,
         xMin: x0, xMax: x1, yMin: y0, yMax: y1,
         steps: UInt16(n), kind: .cubic
-      ))
+      ),
+      in: &arena)
   }
 }
 
@@ -589,7 +498,8 @@ private func appendArcPrim(
   fWidth: Float,
   fHeight: Float,
   bounds: inout IngestBounds,
-  prims: inout RawArena<SymbolicPrim>
+  prims: inout BumpArray<SymbolicPrim>,
+  arena: inout BumpAllocator
 ) {
   let center = xform.apply(rawArc.center)
   let xAxis = xform.applyVector(rawArc.xAxis)
@@ -614,7 +524,7 @@ private func appendArcPrim(
     let t1 = -s1 * xAxis + c1 * yAxis
     appendCubicPrim(
       p0, p0 + k * t0, p3 - k * t1, p3,
-      fWidth: fWidth, fHeight: fHeight, bounds: &bounds, prims: &prims)
+      fWidth: fWidth, fHeight: fHeight, bounds: &bounds, prims: &prims, arena: &arena)
     c0 = c1
     s0 = s1
     p0 = p3
@@ -623,7 +533,6 @@ private func appendArcPrim(
 
 private func ingestOp(
   _ op: borrowing DrawOp,
-  workerIndex: Int,
   arena: inout Stage1WorkerArena,
   width: Int,
   height: Int,
@@ -633,6 +542,9 @@ private func ingestOp(
   let color = op.color
   let alpha = color.alpha.clamped(from: 0, to: 1)
   if alpha <= 0 {
+    meta.prims = nil
+    meta.rowOffsets = nil
+    meta.rowPrims = nil
     meta.primCount = 0
     meta.wyMin = 0
     meta.wyMax = -1
@@ -648,13 +560,14 @@ private func ingestOp(
   meta.packedSolid = pack(pF)
   meta.isOpaque = alpha >= (1.0 - 1.0 / 512.0)
   meta.fillRule = op.fillRule
-  meta.worker = UInt16(workerIndex)
-  meta.rowOffsetsStart = -1
+  meta.rowOffsets = nil
+  meta.rowPrims = nil
 
   let fWidth = Float(width)
   let fHeight = Float(height)
   let xform = Affine2D(op.transform)
-  let primStart = arena.prims.count
+  let opFrameMark = arena.frame.mark()
+  var prims = BumpArray<SymbolicPrim>(capacity: 32, in: &arena.frame)
   var bounds = IngestBounds()
 
   let opsSpan = op.path.operations.span
@@ -672,7 +585,7 @@ private func ingestOp(
         if currentPoint != subPathStart {
           appendLinePrim(
             transformedCurrent, transformedStart, fWidth: fWidth, fHeight: fHeight,
-            bounds: &bounds, prims: &arena.prims)
+            bounds: &bounds, prims: &prims, arena: &arena.frame)
         }
         subPathHasSegments = false
       }
@@ -693,7 +606,7 @@ private func ingestOp(
       let nextT = xform.apply(pt)
       appendLinePrim(
         transformedCurrent, nextT, fWidth: fWidth, fHeight: fHeight,
-        bounds: &bounds, prims: &arena.prims)
+        bounds: &bounds, prims: &prims, arena: &arena.frame)
       currentPoint = pt
       transformedCurrent = nextT
       subPathHasSegments = true
@@ -709,7 +622,7 @@ private func ingestOp(
       let nextT = xform.apply(pt)
       appendQuadPrim(
         transformedCurrent, ctrlT, nextT, fWidth: fWidth, fHeight: fHeight,
-        bounds: &bounds, prims: &arena.prims)
+        bounds: &bounds, prims: &prims, arena: &arena.frame)
       currentPoint = pt
       transformedCurrent = nextT
       subPathHasSegments = true
@@ -726,7 +639,7 @@ private func ingestOp(
       let nextT = xform.apply(pt)
       appendCubicPrim(
         transformedCurrent, c1T, c2T, nextT, fWidth: fWidth, fHeight: fHeight,
-        bounds: &bounds, prims: &arena.prims)
+        bounds: &bounds, prims: &prims, arena: &arena.frame)
       currentPoint = pt
       transformedCurrent = nextT
       subPathHasSegments = true
@@ -743,12 +656,12 @@ private func ingestOp(
         let arcStartT = xform.apply(arcStart)
         appendLinePrim(
           transformedCurrent, arcStartT, fWidth: fWidth, fHeight: fHeight,
-          bounds: &bounds, prims: &arena.prims)
+          bounds: &bounds, prims: &prims, arena: &arena.frame)
         transformedCurrent = arcStartT
       }
       appendArcPrim(
         arc, xform: xform, fWidth: fWidth, fHeight: fHeight,
-        bounds: &bounds, prims: &arena.prims)
+        bounds: &bounds, prims: &prims, arena: &arena.frame)
       currentPoint = arc.end
       transformedCurrent = xform.apply(currentPoint)
       subPathHasSegments = true
@@ -758,7 +671,7 @@ private func ingestOp(
         if currentPoint != subPathStart {
           appendLinePrim(
             transformedCurrent, transformedStart, fWidth: fWidth, fHeight: fHeight,
-            bounds: &bounds, prims: &arena.prims)
+            bounds: &bounds, prims: &prims, arena: &arena.frame)
         }
         subPathHasSegments = false
       }
@@ -775,12 +688,13 @@ private func ingestOp(
   if subPathHasSegments && currentPoint != subPathStart {
     appendLinePrim(
       transformedCurrent, transformedStart, fWidth: fWidth, fHeight: fHeight,
-      bounds: &bounds, prims: &arena.prims)
+      bounds: &bounds, prims: &prims, arena: &arena.frame)
   }
 
-  let primCount = arena.prims.count - primStart
+  let primCount = prims.count
   guard primCount > 0 else {
-    meta.primStart = Int32(primStart)
+    arena.frame.rewind(to: opFrameMark)
+    meta.prims = nil
     meta.primCount = 0
     meta.wyMin = 0
     meta.wyMax = -1
@@ -790,14 +704,16 @@ private func ingestOp(
   let wyMin = max(0, fastFloor(bounds.yMin * 0.25))
   let wyMax = min(wideTileYCount - 1, fastFloor(bounds.yMax * 0.25))
   guard wyMin <= wyMax else {
-    meta.primStart = Int32(primStart)
+    arena.frame.rewind(to: opFrameMark)
+    meta.prims = nil
     meta.primCount = 0
     meta.wyMin = 0
     meta.wyMax = -1
     return
   }
 
-  meta.primStart = Int32(primStart)
+  let primsPtr = prims.immutableBuffer.baseAddress!
+  meta.prims = primsPtr
   meta.primCount = Int32(primCount)
   meta.wyMin = Int32(wyMin)
   meta.wyMax = Int32(wyMax)
@@ -806,16 +722,13 @@ private func ingestOp(
   // Build O(1) local per-wy CSR index for multi-row paths so binning never scans off-row prims
   let rowSpan = wyMax - wyMin + 1
   if primCount > 12 && rowSpan >= 3 {
-    arena.rowCountsScratch.reset()
-    let countsStart = arena.rowCountsScratch.reserveRange(rowSpan)
-    let countsPtr = arena.rowCountsScratch.ptr + countsStart
-    countsPtr.update(repeating: 0, count: rowSpan)
+    let sMark = arena.scratch.mark()
+    defer { arena.scratch.rewind(to: sMark) }
 
-    let primsPtr = arena.prims.ptr
+    let countsPtr = arena.scratch.allocateZeroed(Int32.self, count: rowSpan).baseAddress!
     for p in 0..<primCount {
-      let idx = primStart + p
-      let r0 = max(wyMin, fastFloor(primsPtr[idx].yMin * 0.25)) - wyMin
-      let r1 = min(wyMax, fastFloor(primsPtr[idx].yMax * 0.25)) - wyMin
+      let r0 = max(wyMin, fastFloor(primsPtr[p].yMin * 0.25)) - wyMin
+      let r1 = min(wyMax, fastFloor(primsPtr[p].yMax * 0.25)) - wyMin
       if r0 <= r1 {
         for r in r0...r1 {
           countsPtr[r] &+= 1
@@ -823,31 +736,32 @@ private func ingestOp(
       }
     }
 
-    let offsetsBase = arena.rowOffsets.reserveRange(rowSpan + 1)
-    let offsetsPtr = arena.rowOffsets.ptr + offsetsBase
-    var running: Int32 = Int32(arena.rowPrims.count)
+    let offsetsPtr = arena.frame.allocate(Int32.self, count: rowSpan + 1).baseAddress!
+    var running: Int32 = 0
     for r in 0..<rowSpan {
       offsetsPtr[r] = running
       running &+= countsPtr[r]
       countsPtr[r] = offsetsPtr[r]
     }
     offsetsPtr[rowSpan] = running
-    _ = arena.rowPrims.reserveRange(Int(running) - arena.rowPrims.count)
-    let rowPrimsPtr = arena.rowPrims.ptr
 
-    for p in 0..<primCount {
-      let absIdx = Int32(primStart + p)
-      let r0 = max(wyMin, fastFloor(primsPtr[Int(absIdx)].yMin * 0.25)) - wyMin
-      let r1 = min(wyMax, fastFloor(primsPtr[Int(absIdx)].yMax * 0.25)) - wyMin
-      if r0 <= r1 {
-        for r in r0...r1 {
-          let dst = Int(countsPtr[r])
-          rowPrimsPtr[dst] = absIdx
-          countsPtr[r] = Int32(dst + 1)
+    let rowPrimsPtr = arena.frame.allocate(Int32.self, count: Int(running)).baseAddress
+    if let rowPrimsPtr {
+      for p in 0..<primCount {
+        let localIdx = Int32(p)
+        let r0 = max(wyMin, fastFloor(primsPtr[p].yMin * 0.25)) - wyMin
+        let r1 = min(wyMax, fastFloor(primsPtr[p].yMax * 0.25)) - wyMin
+        if r0 <= r1 {
+          for r in r0...r1 {
+            let dst = Int(countsPtr[r])
+            rowPrimsPtr[dst] = localIdx
+            countsPtr[r] = Int32(dst + 1)
+          }
         }
       }
     }
-    meta.rowOffsetsStart = Int32(offsetsBase)
+    meta.rowOffsets = UnsafePointer(offsetsPtr)
+    meta.rowPrims = rowPrimsPtr.map { UnsafePointer($0) }
   }
 }
 
@@ -905,7 +819,7 @@ private func primXSpanOnBand(
 
 @inline(__always)
 private func visitSingleWideTilePrim(
-  absPrimIdx: Int32,
+  primIdx: Int32,
   primsPtr: UnsafePointer<SymbolicPrim>,
   yBand0: Float,
   yBand1: Float,
@@ -914,9 +828,10 @@ private func visitSingleWideTilePrim(
   wTotalInTile: inout SIMD4<Int32>,
   minBlock: inout Int,
   maxBlock: inout Int,
-  primRefs: inout RawArena<Int32>
+  primRefs: inout BumpArray<Int32>,
+  frameArena: inout BumpAllocator
 ) {
-  let prPtr = primsPtr + Int(absPrimIdx)
+  let prPtr = primsPtr + Int(primIdx)
   guard let (x0, x1) = primXSpanOnBand(prPtr, yBand0: yBand0, yBand1: yBand1) else { return }
   if x0 >= Float(SBIR_WIDE_W) { return }
 
@@ -926,7 +841,7 @@ private func visitSingleWideTilePrim(
     return
   }
 
-  primRefs.append(absPrimIdx)
+  primRefs.append(primIdx, in: &frameArena)
   if needExitWinding {
     wTotalInTile &+= quantizedRowDy(
       yStart: prPtr.pointee.p0.y, yEnd: prPtr.pointee.endPoint.y, yBand0: yBand0)
@@ -940,128 +855,133 @@ private func visitSingleWideTilePrim(
 private func binRowBand(
   wyStart: Int,
   wyEnd: Int,
-  bandIndex: Int,
   opCount: Int,
   opMetas: UnsafePointer<OpMeta>,
-  stage1Workers: UnsafePointer<Stage1WorkerArena>,
   wideTileXCount: Int,
   arena: inout BinBandArena,
-  tileDirectory: UnsafeMutablePointer<SIMD2<Int32>>
+  tileDirectory: UnsafeMutablePointer<UnsafeBufferPointer<TileOpEntry>>
 ) {
-  let bandTileCount = (wyEnd - wyStart) * wideTileXCount
-  _ = arena.tileSlices.reserveRange(bandTileCount)
-
   // Pre-filter ops overlapping `[wyStart, wyEnd)` once per band
-  arena.bandOps.reset()
+  var bandOps = BumpArray<Int32>(capacity: min(opCount, 512), in: &arena.scratch)
   for opIdx in 0..<opCount {
     let m = opMetas + opIdx
     if m.pointee.primCount > 0 && Int(m.pointee.wyMax) >= wyStart && Int(m.pointee.wyMin) < wyEnd {
-      arena.bandOps.append(Int32(opIdx))
+      bandOps.append(Int32(opIdx), in: &arena.scratch)
     }
   }
-  let bandOpCount = arena.bandOps.count
-  let bandOpsPtr = arena.bandOps.ptr
+  let bandOpCount = bandOps.count
+  guard bandOpCount > 0 else {
+    let empty = UnsafeBufferPointer<TileOpEntry>(start: nil, count: 0)
+    for wy in wyStart..<wyEnd {
+      for wx in 0..<wideTileXCount {
+        tileDirectory[wy * wideTileXCount + wx] = empty
+      }
+    }
+    return
+  }
+  let bandOpsPtr = bandOps.immutableBuffer.baseAddress!
 
   if wideTileXCount == 1 {
+    let rowBaseMark = arena.scratch.mark()
     for wy in wyStart..<wyEnd {
-      let localTileIdx = wy - wyStart
-      tileDirectory[wy] = SIMD2<Int32>(Int32(bandIndex), Int32(localTileIdx))
-
-      let entryStart = arena.entries.count
+      arena.scratch.rewind(to: rowBaseMark)
+      var rowEntries = BumpArray<TileOpEntry>(capacity: 64, in: &arena.scratch)
       let yBand0 = Float(wy * SBIR_TILE_H)
       let yBand1 = yBand0 + Float(SBIR_TILE_H)
 
       for bIdx in 0..<bandOpCount {
         let opIdx = Int(bandOpsPtr[bIdx])
         let meta = opMetas[opIdx]
-        guard Int(meta.wyMin) <= wy, Int(meta.wyMax) >= wy else { continue }
+        guard Int(meta.wyMin) <= wy, Int(meta.wyMax) >= wy, let primsPtr = meta.prims else {
+          continue
+        }
 
-        let s1 = stage1Workers[Int(meta.worker)]
-        let primsPtr = s1.prims.ptr
         // Closed paths strictly left of 512 cannot carry winding past x=512!
         let needExitWinding = meta.opXMax >= Float(SBIR_WIDE_W)
 
         var wLeft = SIMD4<Int32>.zero
         var wTotalInTile = SIMD4<Int32>.zero
-        let primRefStart = arena.primRefs.count
+        let opFrameMark = arena.frame.mark()
+        var primRefs = BumpArray<Int32>()
         var minBlock = 64
         var maxBlock = -1
 
-        if meta.rowOffsetsStart >= 0 {
-          let rOff = Int(meta.rowOffsetsStart) + (wy - Int(meta.wyMin))
-          let pStart = Int(s1.rowOffsets.ptr[rOff])
-          let pEnd = Int(s1.rowOffsets.ptr[rOff + 1])
-          let rpPtr = s1.rowPrims.ptr
+        if let rowOffsets = meta.rowOffsets, let rowPrims = meta.rowPrims {
+          let rOff = wy - Int(meta.wyMin)
+          let pStart = Int(rowOffsets[rOff])
+          let pEnd = Int(rowOffsets[rOff + 1])
           for k in pStart..<pEnd {
             visitSingleWideTilePrim(
-              absPrimIdx: rpPtr[k], primsPtr: primsPtr, yBand0: yBand0, yBand1: yBand1,
+              primIdx: rowPrims[k], primsPtr: primsPtr, yBand0: yBand0, yBand1: yBand1,
               needExitWinding: needExitWinding, wLeft: &wLeft, wTotalInTile: &wTotalInTile,
-              minBlock: &minBlock, maxBlock: &maxBlock, primRefs: &arena.primRefs)
+              minBlock: &minBlock, maxBlock: &maxBlock,
+              primRefs: &primRefs, frameArena: &arena.frame)
           }
         } else {
-          let pStart = meta.primStart
-          let pEnd = pStart + meta.primCount
-          for p in pStart..<pEnd {
+          let pEnd = Int(meta.primCount)
+          for p in 0..<pEnd {
             visitSingleWideTilePrim(
-              absPrimIdx: p, primsPtr: primsPtr, yBand0: yBand0, yBand1: yBand1,
+              primIdx: Int32(p), primsPtr: primsPtr, yBand0: yBand0, yBand1: yBand1,
               needExitWinding: needExitWinding, wLeft: &wLeft, wTotalInTile: &wTotalInTile,
-              minBlock: &minBlock, maxBlock: &maxBlock, primRefs: &arena.primRefs)
+              minBlock: &minBlock, maxBlock: &maxBlock,
+              primRefs: &primRefs, frameArena: &arena.frame)
           }
         }
 
-        let addedPrims = arena.primRefs.count - primRefStart
-        if addedPrims == 0 && wLeft == .zero { continue }
+        let addedPrims = primRefs.count
+        if addedPrims == 0 && wLeft == .zero {
+          arena.frame.rewind(to: opFrameMark)
+          continue
+        }
 
         let wExit = needExitWinding ? (wLeft &+ wTotalInTile) : .zero
         let effMin = wLeft != .zero ? 0 : minBlock
         let effMax = wExit != .zero ? 63 : maxBlock
         let fpMask = bitRangeMask(from: effMin, through: effMax)
         guard fpMask != 0 else {
-          arena.primRefs.count = primRefStart
+          arena.frame.rewind(to: opFrameMark)
           continue
         }
 
-        arena.entries.append(
+        rowEntries.append(
           TileOpEntry(
             wLeft: wLeft,
             footprintMask: fpMask,
+            primRefs: primRefs.immutableBuffer.baseAddress,
             opIndex: Int32(opIdx),
-            primOffset: Int32(primRefStart),
             primCount: Int32(addedPrims)
-          ))
+          ),
+          in: &arena.scratch)
       }
 
-      let entryCount = arena.entries.count - entryStart
-      arena.tileSlices.ptr[localTileIdx] = SIMD2<Int32>(Int32(entryStart), Int32(entryCount))
+      if rowEntries.isEmpty {
+        tileDirectory[wy] = UnsafeBufferPointer(start: nil, count: 0)
+      } else {
+        let out = arena.frame.allocate(TileOpEntry.self, count: rowEntries.count)
+        out.baseAddress!.initialize(from: rowEntries.base!, count: rowEntries.count)
+        tileDirectory[wy] = UnsafeBufferPointer(out)
+      }
     }
     return
   }
 
   // General multi-wide-tile row binning (width > 512, e.g. 1080p / 4K)
-  arena.wxCounts.reset()
-  _ = arena.wxCounts.reserveRange(wideTileXCount)
-  arena.wxOffsets.reset()
-  _ = arena.wxOffsets.reserveRange(wideTileXCount + 1)
-  arena.wxMinBlock.reset()
-  _ = arena.wxMinBlock.reserveRange(wideTileXCount)
-  arena.wxMaxBlock.reset()
-  _ = arena.wxMaxBlock.reserveRange(wideTileXCount)
-  arena.wLeftDiff.reset()
-  _ = arena.wLeftDiff.reserveRange(wideTileXCount + 1)
-  arena.wxTileEntryCounts.reset()
-  _ = arena.wxTileEntryCounts.reserveRange(wideTileXCount)
-  arena.wxCursors.reset()
-  _ = arena.wxCursors.reserveRange(wideTileXCount)
+  let countsPtr = arena.scratch.allocate(Int32.self, count: wideTileXCount).baseAddress!
+  let offPtr = arena.scratch.allocate(Int32.self, count: wideTileXCount + 1).baseAddress!
+  let minBPtr = arena.scratch.allocate(Int32.self, count: wideTileXCount).baseAddress!
+  let maxBPtr = arena.scratch.allocate(Int32.self, count: wideTileXCount).baseAddress!
+  let wDiffPtr = arena.scratch.allocate(SIMD4<Int32>.self, count: wideTileXCount + 1).baseAddress!
+  let tileEntryCountsPtr = arena.scratch.allocate(Int.self, count: wideTileXCount).baseAddress!
+  let wxTilePtrs = arena.scratch.allocate(
+    UnsafeMutablePointer<TileOpEntry>?.self, count: wideTileXCount
+  ).baseAddress!
 
   let invWideW: Float = 1.0 / Float(SBIR_WIDE_W)
+  let rowBaseMark = arena.scratch.mark()
 
   for wy in wyStart..<wyEnd {
-    arena.rowEntries.reset()
-    let countsPtr = arena.wxCounts.ptr
-    let wDiffPtr = arena.wLeftDiff.ptr
-    let minBPtr = arena.wxMinBlock.ptr
-    let maxBPtr = arena.wxMaxBlock.ptr
-    let tileEntryCountsPtr = arena.wxTileEntryCounts.ptr
+    arena.scratch.rewind(to: rowBaseMark)
+    var rowEntries = BumpArray<RowEntryItem>(capacity: 128, in: &arena.scratch)
     tileEntryCountsPtr.update(repeating: 0, count: wideTileXCount)
 
     let yBand0 = Float(wy * SBIR_TILE_H)
@@ -1070,34 +990,36 @@ private func binRowBand(
     for bIdx in 0..<bandOpCount {
       let opIdx = Int(bandOpsPtr[bIdx])
       let meta = opMetas[opIdx]
-      guard Int(meta.wyMin) <= wy, Int(meta.wyMax) >= wy else { continue }
-
-      let s1 = stage1Workers[Int(meta.worker)]
-      let primsPtr = s1.prims.ptr
+      guard Int(meta.wyMin) <= wy, Int(meta.wyMax) >= wy, let primsPtr = meta.prims else {
+        continue
+      }
 
       countsPtr.update(repeating: 0, count: wideTileXCount)
       wDiffPtr.update(repeating: .zero, count: wideTileXCount + 1)
       minBPtr.update(repeating: 64, count: wideTileXCount)
       maxBPtr.update(repeating: -1, count: wideTileXCount)
-      arena.wxPrimScratch.reset()
 
-      let useCSR = meta.rowOffsetsStart >= 0
+      let opScratchMark = arena.scratch.mark()
+      var wxPrimScratch = BumpArray<WxPrimItem>(capacity: 64, in: &arena.scratch)
+
       let loopStart: Int
       let loopEnd: Int
-      let rpPtr = s1.rowPrims.ptr
-      if useCSR {
-        let rOff = Int(meta.rowOffsetsStart) + (wy - Int(meta.wyMin))
-        loopStart = Int(s1.rowOffsets.ptr[rOff])
-        loopEnd = Int(s1.rowOffsets.ptr[rOff + 1])
+      let rowPrimsPtr = meta.rowPrims
+      if let rowOffsets = meta.rowOffsets, rowPrimsPtr != nil {
+        let rOff = wy - Int(meta.wyMin)
+        loopStart = Int(rowOffsets[rOff])
+        loopEnd = Int(rowOffsets[rOff + 1])
       } else {
-        loopStart = Int(meta.primStart)
-        loopEnd = loopStart + Int(meta.primCount)
+        loopStart = 0
+        loopEnd = Int(meta.primCount)
       }
 
       for iter in loopStart..<loopEnd {
-        let absPrimIdx = useCSR ? rpPtr[iter] : Int32(iter)
-        let prPtr = primsPtr + Int(absPrimIdx)
-        guard let (x0, x1) = primXSpanOnBand(prPtr, yBand0: yBand0, yBand1: yBand1) else { continue }
+        let primIdx = rowPrimsPtr != nil ? rowPrimsPtr![iter] : Int32(iter)
+        let prPtr = primsPtr + Int(primIdx)
+        guard let (x0, x1) = primXSpanOnBand(prPtr, yBand0: yBand0, yBand1: yBand1) else {
+          continue
+        }
         if x0 >= Float(wideTileXCount * SBIR_WIDE_W) { continue }
 
         let dY4 = quantizedRowDy(
@@ -1113,7 +1035,7 @@ private func binRowBand(
         let wx1 = min(wideTileXCount - 1, rawWx1)
 
         if wx0 <= wx1 {
-          arena.wxPrimScratch.append((absPrimIdx, wx0, wx1))
+          wxPrimScratch.append(WxPrimItem(primIdx: primIdx, wx0: wx0, wx1: wx1), in: &arena.scratch)
           for wx in wx0...wx1 {
             countsPtr[wx] &+= 1
             let tileX0 = Float(wx * SBIR_WIDE_W)
@@ -1132,29 +1054,28 @@ private func binRowBand(
         }
       }
 
-      let offPtr = arena.wxOffsets.ptr
-      let refBase = arena.primRefs.count
       var totalRefs = 0
       for wx in 0..<wideTileXCount {
-        offPtr[wx] = Int32(refBase + totalRefs)
+        offPtr[wx] = Int32(totalRefs)
         totalRefs += Int(countsPtr[wx])
       }
+      var refsBase: UnsafeMutablePointer<Int32>? = nil
       if totalRefs > 0 {
-        _ = arena.primRefs.reserveRange(totalRefs)
-        let refsPtr = arena.primRefs.ptr
+        refsBase = arena.frame.allocate(Int32.self, count: totalRefs).baseAddress!
         for wx in 0..<wideTileXCount {
           countsPtr[wx] = offPtr[wx]
         }
-        let scratchPtr = arena.wxPrimScratch.ptr
-        for sIdx in 0..<arena.wxPrimScratch.count {
+        let scratchPtr = wxPrimScratch.immutableBuffer.baseAddress!
+        for sIdx in 0..<wxPrimScratch.count {
           let item = scratchPtr[sIdx]
           for wx in item.wx0...item.wx1 {
             let pos = Int(countsPtr[wx])
-            refsPtr[pos] = item.absIdx
+            refsBase![pos] = item.primIdx
             countsPtr[wx] = Int32(pos + 1)
           }
         }
       }
+      arena.scratch.rewind(to: opScratchMark)
 
       var runningWLeft = SIMD4<Int32>.zero
       for wx in 0..<wideTileXCount {
@@ -1164,11 +1085,12 @@ private func binRowBand(
         if pCount == 0 && runningWLeft == .zero { continue }
 
         var wExit = runningWLeft &+ wDiffPtr[wx + 1]
-        if pCount > 0 {
+        let wxRefsPtr: UnsafePointer<Int32>? =
+          pCount > 0 ? UnsafePointer(refsBase! + Int(pStart)) : nil
+        if pCount > 0, let wxRefsPtr {
           let nextStartX = Float((wx + 1) * SBIR_WIDE_W)
-          let refsPtr = arena.primRefs.ptr
-          for k in Int(pStart)..<Int(pStart + pCount) {
-            if primsPtr[Int(refsPtr[k])].xMax > nextStartX {
+          for k in 0..<Int(pCount) {
+            if primsPtr[Int(wxRefsPtr[k])].xMax > nextStartX {
               wExit |= SIMD4<Int32>(repeating: 1)
               break
             }
@@ -1181,39 +1103,41 @@ private func binRowBand(
         guard fpMask != 0 else { continue }
 
         tileEntryCountsPtr[wx] += 1
-        arena.rowEntries.append(
-          (
-            wx,
-            TileOpEntry(
+        rowEntries.append(
+          RowEntryItem(
+            wx: wx,
+            entry: TileOpEntry(
               wLeft: runningWLeft,
               footprintMask: fpMask,
+              primRefs: wxRefsPtr,
               opIndex: Int32(opIdx),
-              primOffset: pStart,
               primCount: pCount
             )
-          ))
+          ),
+          in: &arena.scratch)
       }
     }
 
-    let wxCursorsPtr = arena.wxCursors.ptr
     for wx in 0..<wideTileXCount {
-      let localTileIdx = (wy - wyStart) * wideTileXCount + wx
       let wtIndex = wy * wideTileXCount + wx
-      tileDirectory[wtIndex] = SIMD2<Int32>(Int32(bandIndex), Int32(localTileIdx))
-
       let cnt = tileEntryCountsPtr[wx]
-      let start = arena.entries.reserveRange(cnt)
-      wxCursorsPtr[wx] = start
-      arena.tileSlices.ptr[localTileIdx] = SIMD2<Int32>(Int32(start), Int32(cnt))
+      if cnt == 0 {
+        wxTilePtrs[wx] = nil
+        tileDirectory[wtIndex] = UnsafeBufferPointer(start: nil, count: 0)
+      } else {
+        let out = arena.frame.allocate(TileOpEntry.self, count: cnt)
+        wxTilePtrs[wx] = out.baseAddress
+        tileDirectory[wtIndex] = UnsafeBufferPointer(out)
+      }
     }
 
-    let entriesPtr = arena.entries.ptr
-    let rePtr = arena.rowEntries.ptr
-    for i in 0..<arena.rowEntries.count {
-      let (wx, entry) = rePtr[i]
-      let pos = wxCursorsPtr[wx]
-      entriesPtr[pos] = entry
-      wxCursorsPtr[wx] = pos + 1
+    if let rePtr = rowEntries.immutableBuffer.baseAddress {
+      for i in 0..<rowEntries.count {
+        let item = rePtr[i]
+        let dst = wxTilePtrs[item.wx]!
+        dst.initialize(to: item.entry)
+        wxTilePtrs[item.wx] = dst + 1
+      }
     }
   }
 }
@@ -1790,11 +1714,8 @@ private func packPlanar8(
 private func executeWideTileFTB(
   wx: Int,
   wy: Int,
-  entryStart: Int,
-  entryCount: Int,
-  bandArena: inout BinBandArena,
+  entries: UnsafeBufferPointer<TileOpEntry>,
   opMetas: UnsafePointer<OpMeta>,
-  stage1Workers: UnsafePointer<Stage1WorkerArena>,
   scratch: inout TileWorkerScratch,
   pixels: UnsafeMutablePointer<Pixel>,
   width: Int,
@@ -1805,7 +1726,7 @@ private func executeWideTileFTB(
   let tileStartY = wy * SBIR_TILE_H
   let tileWidth = min(SBIR_WIDE_W, width - tileStartX)
   let rowCount = min(SBIR_TILE_H, height - tileStartY)
-  guard tileWidth > 0, rowCount > 0 else { return }
+  guard tileWidth > 0, rowCount > 0, let entriesPtr = entries.baseAddress else { return }
 
   let blockCount = (tileWidth + SBIR_BLOCK_W - 1) >> 3
   let validBlocksMask: UInt64 =
@@ -1815,8 +1736,6 @@ private func executeWideTileFTB(
   var touchedMask: UInt64 = 0
   var directWrittenMask: UInt64 = 0
 
-  let entriesPtr = bandArena.entries.ptr
-  let primRefsPtr = bandArena.primRefs.ptr
   let d2Vecs = scratch.delta2Vecs
   let rawD2Base = UnsafeMutableRawPointer(d2Vecs).assumingMemoryBound(to: Int32.self)
   let planarAcc = scratch.planarAcc
@@ -1824,8 +1743,8 @@ private func executeWideTileFTB(
   let fTileStartY = Float(tileStartY)
   let covEps = SIMD8<Float>(repeating: 1.0 / 4096.0)
 
-  var idx = entryStart + entryCount - 1
-  while idx >= entryStart {
+  var idx = entries.count - 1
+  while idx >= 0 {
     defer { idx -= 1 }
 
     if opaqueMask == UInt64.max { break }
@@ -1905,10 +1824,10 @@ private func executeWideTileFTB(
     var impulseMask: UInt64 = 0
     var guardDirty = false
 
-    let workerPrims = stage1Workers[Int(meta.worker)].prims.ptr
-    let pStart = Int(entry.primOffset)
-    let pEnd = pStart + Int(entry.primCount)
-    for k in pStart..<pEnd {
+    let workerPrims = meta.prims!
+    let primRefsPtr = entry.primRefs!
+    let pCount = Int(entry.primCount)
+    for k in 0..<pCount {
       rasterizeSymbolicPrim(
         workerPrims + Int(primRefsPtr[k]),
         tileStartX: fTileStartX,
