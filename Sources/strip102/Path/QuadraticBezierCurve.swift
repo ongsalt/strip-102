@@ -64,12 +64,8 @@ extension QuadraticBezierCurve: Curve {
   }
 
   /// appends every point after `start`, so the caller can chain segments without duplicating joints
-  public func flatten(into output: inout some Writer<Point> & ~Copyable, tolerance: Float) {
-    func walk(
-      _ curve: QuadraticBezierCurve,
-      _ depth: Int,
-      into output: inout some Writer<Point> & ~Copyable
-    ) {
+  public func flatten<W: Writer<Point> & ~Copyable>(into output: inout W, tolerance: Float) {
+    func walk(_ curve: QuadraticBezierCurve, _ depth: Int, into output: inout W) {
       if curve.isFlat(tolerance: tolerance) || depth >= maxSubdivisionDepth {
         output.append(curve.end)
         return

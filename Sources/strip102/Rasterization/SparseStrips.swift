@@ -15,25 +15,23 @@ struct StripSlice: Sendable {
 /// Each thread exclusively mutates its own instance during the parallel rasterize pass;
 /// the render thread resets all of them once `rasterize` completes.
 struct WorkerContext: ~Copyable, Sendable {
-  // per-op scratch (cleared at the start of each op, keeping capacity)
-  var tiles: [Tile] = []
+  // per-op scratch (rewound in O(1) at the start of each op, chunks stay warm in L1/L2)
+  var scratchArena: BumpAllocator
   var rowBackgrounds: UniqueArray<Int>
 
   // per-frame storage (cleared at the end of `rasterize`, keeping capacity)
   var strips: UniqueArray<Strip>
-  var coverage: UniqueArray<Float>
-  /// active float count in `coverage`; reset to 0 each frame so we never re-zero on reuse
-  var coverageCount: Int = 0
+  var coverageArena: BumpAllocator
 
-  init(tileCapacity: Int = 1024 * 128) {
+  init(coverageChunkBytes: Int = 256 * 1024, scratchChunkBytes: Int = 64 * 1024) {
+    self.scratchArena = BumpAllocator(initialChunkBytes: scratchChunkBytes)
     self.rowBackgrounds = UniqueArray(capacity: 256)
     self.strips = UniqueArray(capacity: 1024)
-    self.coverage = UniqueArray(repeating: 0, count: tileCapacity * TILE_SIZE * TILE_SIZE)
-    self.tiles.reserveCapacity(1024)
+    self.coverageArena = BumpAllocator(initialChunkBytes: coverageChunkBytes)
   }
 
   mutating func resetOp(yTileCount: Int) {
-    tiles.removeAll(keepingCapacity: true)
+    scratchArena.reset()
     guard yTileCount > 0 else { return }
     if rowBackgrounds.count < yTileCount {
       rowBackgrounds.append(copying: repeatElement(0, count: yTileCount - rowBackgrounds.count))
@@ -45,7 +43,7 @@ struct WorkerContext: ~Copyable, Sendable {
 
   mutating func resetFrame() {
     strips.removeAll()
-    coverageCount = 0
+    coverageArena.reset()
   }
 
   /// Rasterizes a single draw op into this worker's strip list and returns its slice.
@@ -54,14 +52,18 @@ struct WorkerContext: ~Copyable, Sendable {
   ) -> StripSlice {
     resetOp(yTileCount: yTileCount)
 
-    let lines = op.path.breakIntoLines(transform: op.transform, tolerance: 0.1)
+    let lines = scratchArena.buildArray(Line.self, capacity: 256) { writer in
+      op.path.writeLines(transform: op.transform, tolerance: 0.1, into: &writer)
+    }
+    var tiles = BumpArray<Tile>(capacity: 512, in: &scratchArena)
     generateTiles(
-      lines: lines, width: width, height: height, tiles: &tiles, rowBackgrounds: &rowBackgrounds)
+      lines: lines.span, width: width, height: height,
+      tiles: &tiles, arena: &scratchArena, rowBackgrounds: &rowBackgrounds)
 
     let start = strips.count
     generateStrips(
-      tiles: tiles, rowBackgrounds: rowBackgrounds.span,
-      coverage: &coverage, coverageCount: &coverageCount, into: &strips)
+      tiles: tiles.span, rowBackgrounds: rowBackgrounds.span,
+      coverageArena: &coverageArena, into: &strips)
     return StripSlice(
       worker: UInt16(workerIndex),
       start: Int32(start),
@@ -75,6 +77,8 @@ struct SparseStripCache: ~Copyable {
   var workers: UniqueArray<WorkerContext>
   /// Reused per-frame index mapping each op `i` to its slice in `workers[slice.worker].strips`.
   var opStrips: [StripSlice] = []
+  /// Reused per-frame arena for wide-tile command binning (`counts`, `offsets`, `writeCursor`, `commands`).
+  var wideTileArena = BumpAllocator(initialChunkBytes: 256 * 1024)
 
   init(threads: Int) {
     var workers = UniqueArray<WorkerContext>(capacity: threads)
@@ -88,6 +92,7 @@ struct SparseStripCache: ~Copyable {
     for t in 0..<workers.count {
       workers[t].resetFrame()
     }
+    wideTileArena.reset()
   }
 }
 
@@ -127,6 +132,7 @@ func fillSparseStrips(
     ops: ops,
     stripSlices: cache.opStrips.span.extracting(0..<ops.count),
     workers: cache.workers.span,
+    wideTileArena: &cache.wideTileArena,
     into: &pixels,
     width: width,
     height: height,
@@ -139,6 +145,7 @@ private func compositeWideTiles(
   ops: Span<DrawOp>,
   stripSlices: Span<StripSlice>,
   workers: Span<WorkerContext>,
+  wideTileArena: inout BumpAllocator,
   into pixels: inout MutableSpan<Pixel>,
   width: Int,
   height: Int,
@@ -153,40 +160,41 @@ private func compositeWideTiles(
     workers: workers,
     ops: ops,
     tileSize: TILE_SIZE,
-    threads: threads
+    threads: threads,
+    arena: &wideTileArena
   )
 
   let tileCount = wideTileCommands.tileCount
   let allCommands = wideTileCommands.commands.span
-  let offsets = wideTileCommands.offsets
+  let offsets = wideTileCommands.offsets.span
   pixels.withUnsafeMutableBufferPointer { buffer in
     nonisolated(unsafe) let buffer = buffer
     parallelFor(count: tileCount, threads: threads) { i, _ in
       let x = i % wideTileXCount
       let y = i / wideTileXCount
       drawWideTile(
-        x: x, y: y, ops: allCommands.extracting(offsets[i]..<offsets[i + 1]),
-        workers: workers, pixels: buffer.baseAddress!, width: width, height: height,
-        stride: stride)
+        x: x, y: y,
+        ops: allCommands.extracting(offsets[unchecked: i]..<offsets[unchecked: i + 1]),
+        pixels: buffer.baseAddress!, width: width, height: height, stride: stride)
     }
   }
 }
 
-struct Tile {
+struct Tile: BitwiseCopyable {
   let x: UInt16
   let y: UInt16
   let line: Line
   let hasWinding: Bool
 }
 
-struct Strip: Sendable {
+struct Strip: @unchecked Sendable, BitwiseCopyable {
   var x: UInt16
   var y: UInt16
   /// strip width in tiles (`width * TILE_SIZE * TILE_SIZE` floats)
   var width: UInt16
-  /// start index in the owning worker's `coverage` array (in floats)
-  var coverageOffset: Int32
   var shouldFillLeft: Bool
+  /// pointer into the owning worker's `coverageArena` (`width * TILE_SIZE * TILE_SIZE` floats)
+  var coverage: UnsafePointer<Float>
 }
 
 /// floor division, so negative coordinates bin into negative tiles instead of
@@ -197,17 +205,18 @@ private func tileIndex(_ v: Float) -> Int {
 }
 
 private func generateTiles(
-  lines: borrowing [Line],
+  lines: Span<Line>,
   width: Int,
   height: Int,
-  tiles: inout [Tile],
+  tiles: inout BumpArray<Tile>,
+  arena: inout BumpAllocator,
   rowBackgrounds: inout UniqueArray<Int>
 ) {
   let xTileCount = (width + TILE_SIZE - 1) / TILE_SIZE
   let yTileCount = (height + TILE_SIZE - 1) / TILE_SIZE
 
-  let l = lines.span
-  for line in l {
+  for i in lines.indices {
+    let line = lines[unchecked: i]
     // print(line)
     let yStart = tileIndex(line.start.y)
     let yEnd = tileIndex(line.end.y)
@@ -251,7 +260,7 @@ private func generateTiles(
           line: xBinnedLine,
           hasWinding: hasWinding
         )
-        tiles.append(tile)
+        tiles.append(tile, in: &arena)
         // print(" > \(tile)")
       }
     }
@@ -265,33 +274,12 @@ private func generateTiles(
   }
 }
 
-/// Bumps `cursor` by `tileCount` tiles (growing `coverage` geometrically on demand) and returns
-/// the reserved float range. Newly allocated floats are zeroed once; reused slots are overwritten.
-@inline(__always)
-private func allocateCoverage(
-  tiles tileCount: Int,
-  in coverage: inout UniqueArray<Float>,
-  cursor: inout Int
-) -> Range<Int> {
-  let start = cursor
-  let end = start + tileCount * TILE_SIZE * TILE_SIZE
-  if end > coverage.count {
-    var newCount = max(coverage.count, TILE_SIZE * TILE_SIZE * 1024)
-    while newCount < end { newCount *= 2 }
-    coverage.append(copying: repeatElement(0, count: newCount - coverage.count))
-  }
-  cursor = end
-  return start..<end
-}
-
 private func generateStrips(
-  tiles: borrowing [Tile],
+  tiles: Span<Tile>,
   rowBackgrounds: Span<Int>,
-  coverage: inout UniqueArray<Float>,
-  coverageCount: inout Int,
+  coverageArena: inout BumpAllocator,
   into strips: inout UniqueArray<Strip>
 ) {
-  let tiles = tiles.span
   var winding = 0
   // sentinel, so the first tile's row picks up its background even when it is row 0
   var lastY = -1
@@ -326,10 +314,9 @@ private func generateStrips(
 
     let range = tiles.extracting(start...i)
     let stripWidth = Int(tiles[unchecked: i].x - tiles[unchecked: start].x + 1)
-    let coverageRange = allocateCoverage(tiles: stripWidth, in: &coverage, cursor: &coverageCount)
-
-    var fullSpan = coverage.mutableSpan
-    var coverageSpan = fullSpan._mutatingExtracting(coverageRange)
+    let coverageBuf = coverageArena.allocate(
+      Float.self, count: stripWidth * TILE_SIZE * TILE_SIZE)
+    var coverageSpan = coverageBuf.mutableSpan
     computeCoverage4(
       ofContinousTiles: range,
       into: &coverageSpan,
@@ -339,8 +326,9 @@ private func generateStrips(
     // TODO: fill rule
     strips.append(
       Strip(
-        x: x, y: y, width: UInt16(stripWidth), coverageOffset: Int32(coverageRange.lowerBound),
-        shouldFillLeft: w != 0))
+        x: x, y: y, width: UInt16(stripWidth),
+        shouldFillLeft: w != 0,
+        coverage: UnsafePointer(coverageBuf.baseAddress!)))
     i += 1
   }
 }

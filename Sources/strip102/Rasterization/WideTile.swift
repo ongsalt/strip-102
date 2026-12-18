@@ -1,14 +1,14 @@
-enum WideTileDrawOp: Sendable {
+enum WideTileDrawOp: @unchecked Sendable, BitwiseCopyable {
   case solid(x: UInt16, w: UInt16, Color)
-  case aa(x: UInt16, w: UInt16, Color, worker: UInt16, coverageOffset: Int32)
+  case aa(x: UInt16, w: UInt16, Color, coverage: UnsafePointer<Float>)
 }
 
-/// nested array, flatten, with offset table
+/// nested array, flatten, with offset table (arena-backed, valid until frame arena reset)
 struct WideTileCommands {
-  var commands: [WideTileDrawOp]
-  var offsets: [Int]
+  var commands: UnsafeBufferPointer<WideTileDrawOp>
+  var offsets: UnsafeBufferPointer<Int>
 
-  var tileCount: Int { offsets.count - 1 }
+  var tileCount: Int { max(0, offsets.count - 1) }
 }
 
 func generateWideTileCommands(
@@ -18,7 +18,8 @@ func generateWideTileCommands(
   workers: Span<WorkerContext>,
   ops: Span<DrawOp>,
   tileSize: Int,
-  threads: Int
+  threads: Int,
+  arena: inout BumpAllocator
 ) -> WideTileCommands {
   let wideTileXCount = Int((Float(width) / Float(WIDE_TILE_WIDTH)).rounded(.up))
   let wideTileYCount = Int((Float(height) / Float(TILE_SIZE)).rounded(.up))
@@ -28,10 +29,10 @@ func generateWideTileCommands(
   let rowChunk = (wideTileYCount + threadCount - 1) / threadCount
 
   // Pass 1: count commands per wide tile (same splitting logic as pass 3, tallying only), so
-  // the flat array's per-tile slices can be sized exactly via a prefix sum below.
-  var counts = [Int](repeating: 0, count: tileCount)
-  counts.withUnsafeMutableBufferPointer { countsBuffer in
-    nonisolated(unsafe) let countsBuffer = countsBuffer
+  // the flat buffer's per-tile slices can be sized exactly via a prefix sum below.
+  let counts = arena.allocateZeroed(Int.self, count: tileCount)
+  do {
+    nonisolated(unsafe) let countsBuffer = counts
     parallelFor(count: threadCount, threads: threadCount) { task, _ in
       let yStart = task * rowChunk
       let yEnd = min(yStart + rowChunk, wideTileYCount)
@@ -46,7 +47,7 @@ func generateWideTileCommands(
   }
 
   // Pass 2: prefix sum -> offsets. tile i's slice is offsets[i]..<offsets[i + 1].
-  var offsets = [Int](repeating: 0, count: tileCount + 1)
+  let offsets = arena.allocate(Int.self, count: tileCount + 1)
   var running = 0
   for i in 0..<tileCount {
     offsets[i] = running
@@ -55,36 +56,45 @@ func generateWideTileCommands(
   offsets[tileCount] = running
   let totalCommands = running
 
-  // Pass 3: same walk again, now actually emitting into the flat array. Each tile gets a
+  guard totalCommands > 0 else {
+    return WideTileCommands(
+      commands: UnsafeBufferPointer(start: nil, count: 0),
+      offsets: UnsafeBufferPointer(offsets)
+    )
+  }
+
+  // Pass 3: same walk again, now actually emitting into the flat buffer. Each tile gets a
   // write cursor starting at its offset; since tiles are still partitioned by row band (one
   // thread per band, same as pass 1), no two threads ever touch the same cursor or the same
-  // flat-array position, so plain (non-atomic) increments are safe.
-  var writeCursor = Array(offsets.prefix(tileCount))
+  // flat-buffer position, so plain (non-atomic) increments are safe.
+  let writeCursor = arena.allocate(Int.self, count: tileCount)
+  if tileCount > 0 {
+    writeCursor.baseAddress!.initialize(from: offsets.baseAddress!, count: tileCount)
+  }
 
-  let commands: [WideTileDrawOp] = Array(unsafeUninitializedCapacity: totalCommands) {
-    out, initializedCount in
-    initializedCount = totalCommands
-    nonisolated(unsafe) let out = out
-
-    writeCursor.withUnsafeMutableBufferPointer { cursorBuffer in
-      nonisolated(unsafe) let cursorBuffer = cursorBuffer
-      parallelFor(count: threadCount, threads: threadCount) { task, _ in
-        let yStart = task * rowChunk
-        let yEnd = min(yStart + rowChunk, wideTileYCount)
-        guard yStart < yEnd else { return }
-        walkStrips(
-          ops: ops, stripSlices: stripSlices, workers: workers, tileSize: tileSize,
-          wideTileXCount: wideTileXCount, tileCount: tileCount, yStart: yStart, yEnd: yEnd
-        ) { index, op in
-          let position = cursorBuffer[index]
-          out.initializeElement(at: position, to: op)
-          cursorBuffer[index] = position + 1
-        }
+  let commands = arena.allocate(WideTileDrawOp.self, count: totalCommands)
+  do {
+    nonisolated(unsafe) let out = commands
+    nonisolated(unsafe) let cursorBuffer = writeCursor
+    parallelFor(count: threadCount, threads: threadCount) { task, _ in
+      let yStart = task * rowChunk
+      let yEnd = min(yStart + rowChunk, wideTileYCount)
+      guard yStart < yEnd else { return }
+      walkStrips(
+        ops: ops, stripSlices: stripSlices, workers: workers, tileSize: tileSize,
+        wideTileXCount: wideTileXCount, tileCount: tileCount, yStart: yStart, yEnd: yEnd
+      ) { index, op in
+        let position = cursorBuffer[index]
+        out.initializeElement(at: position, to: op)
+        cursorBuffer[index] = position + 1
       }
     }
   }
 
-  return WideTileCommands(commands: commands, offsets: offsets)
+  return WideTileCommands(
+    commands: UnsafeBufferPointer(commands),
+    offsets: UnsafeBufferPointer(offsets)
+  )
 }
 
 // shared splitting/geometry logic between the counting and filling passes, so they can't drift
@@ -175,8 +185,7 @@ private func walkStrips(
             x: currentX,
             w: UInt16(consumed),  // it tile unit, should not overflow
             ops[i].color,
-            worker: slice.worker,
-            coverageOffset: strip.coverageOffset + Int32(currentOffset * TILE_SIZE * TILE_SIZE)
+            coverage: strip.coverage + currentOffset * TILE_SIZE * TILE_SIZE
           )
         )
         // x will always be 0 in later iteration
@@ -201,7 +210,6 @@ func drawWideTile(
   x: Int,
   y: Int,
   ops: Span<WideTileDrawOp>,
-  workers: Span<WorkerContext>,
   pixels: UnsafeMutablePointer<Pixel>,  // row major tho
   width: Int,
   height: Int,
@@ -237,21 +245,19 @@ func drawWideTile(
         }
       }
 
-    case .aa(let x, let w, let color, let worker, let coverageOffset):
+    case .aa(let x, let w, let color, let coverage):
       let startX = tileStartX + Int(x) * TILE_SIZE  // actual pixel
       let endX = min(startX + Int(w) * TILE_SIZE, width)
       // print(" - Executing aa at x=\(startX)...\(endX)")
       guard startX < endX else { continue }
 
       let source = color.pixel
-      let cov = workers[unchecked: Int(worker)].coverage.span
       for column in 0..<(endX - startX) {
         // column major, 4 rows per pixel column
-        let columnStart = Int(coverageOffset) + column * TILE_SIZE
-        // print(coverage, columnStart)
+        let columnStart = column * TILE_SIZE
         for row in 0..<rowCount {
           // TODO: fill rule, this is nonzero
-          let opacity = min(abs(cov[unchecked: columnStart + row]), 1.0)
+          let opacity = min(abs(coverage[columnStart + row]), 1.0)
           blend(source, &pixels[(tileStartY + row) * stride + startX + column], opacity)
         }
       }
