@@ -34,6 +34,9 @@ let package = Package(
             dependencies: [
                 "Cnanosvg",
                 "Cstb",
+            ],
+            swiftSettings: [
+                .enableExperimentalFeature("Lifetimes")
             ]
         ),
         .testTarget(
