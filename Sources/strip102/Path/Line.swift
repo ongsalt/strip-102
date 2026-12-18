@@ -158,7 +158,7 @@ extension Line: Curve {
     Line(transform.apply(start), transform.apply(end))
   }
 
-  public func writeFlattened(tolerance: Float, into output: inout [Point]) {
+  public func flatten(into output: inout [Point], tolerance: Float) {
     output.append(end)
   }
 }

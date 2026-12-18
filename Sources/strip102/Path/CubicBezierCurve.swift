@@ -38,7 +38,7 @@ public struct CubicBezierCurve: Sendable, Equatable {
   /// polyline that stays within `tolerance` of the curve
   public func flattenRecursiveSubdivision(tolerance: Float) -> [Point] {
     var points = [start]
-    writeFlattened(tolerance: tolerance, into: &points)
+    flatten(into: &points, tolerance: tolerance)
     return points
   }
 }
@@ -67,7 +67,7 @@ extension CubicBezierCurve: Curve {
   }
 
   /// appends every point after `start`, so the caller can chain segments without duplicating joints
-  public func writeFlattened(tolerance: Float, into output: inout [Point]) {
+  public func flatten(into output: inout [Point], tolerance: Float) {
     func walk(_ curve: CubicBezierCurve, _ depth: Int) {
       if curve.isFlat(tolerance: tolerance) || depth >= maxSubdivisionDepth {
         output.append(curve.end)

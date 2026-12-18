@@ -106,8 +106,13 @@ public struct SubPath: Sendable, Equatable {
 
   // TODO: stop doing recursive subdivision
   public func writeLines(tolerance: Float = defaultFlattenTolerance, into output: inout [Line]) {
+    guard let first = segments.first else { return }
+    var points = [first.start]
     for segment in segments {
-      segment.writeLines(tolerance: tolerance, into: &output)
+      segment.flatten(into: &points, tolerance: tolerance)
+    }
+    for i in 1..<points.count {
+      output.append(Line(points[i - 1], points[i]))
     }
   }
 

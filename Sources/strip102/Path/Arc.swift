@@ -33,7 +33,7 @@ public struct Arc: Sendable, Equatable {
   /// polyline that stays within `tolerance` of the arc
   public func flattenUniform(tolerance: Float) -> [Point] {
     var points = [start]
-    writeFlattened(tolerance: tolerance, into: &points)
+    flatten(into: &points, tolerance: tolerance)
     return points
   }
 }
@@ -61,7 +61,7 @@ extension Arc: Curve {
   }
 
   /// appends every point after `start`, so the caller can chain segments without duplicating joints
-  public func writeFlattened(tolerance: Float, into output: inout [Point]) {
+  public func flatten(into output: inout [Point], tolerance: Float) {
     // every point sits within sqrt(|xAxis|² + |yAxis|²) of the center, even when the axes
     // are sheared (Cauchy-Schwarz on cos·xAxis + sin·yAxis)
     let radius = (xAxis.lengthSquared + yAxis.lengthSquared).squareRoot()
