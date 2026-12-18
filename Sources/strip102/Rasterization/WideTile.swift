@@ -209,6 +209,14 @@ private func walkStrips(
   }
 }
 
+@inline(__always)
+private func tileRangeMask(x: Int, w: Int) -> UInt64 {
+  guard w > 0, x < 64 else { return 0 }
+  let count = min(w, 64 - x)
+  let bits = count >= 64 ? UInt64.max : ((UInt64(1) &<< count) &- 1)
+  return bits &<< x
+}
+
 /// Blends a wide tile's op list straight into the pixel buffer.
 ///
 /// The canvas stores premultiplied float, so a blend is one multiply and one fused multiply-add
@@ -226,29 +234,89 @@ func drawWideTile(
 ) {
   let tileStartX = x * WIDE_TILE_WIDTH
   let tileStartY = y * TILE_SIZE
+  let tileWidth = min(WIDE_TILE_WIDTH, width - tileStartX)
   let rowCount = min(TILE_SIZE, height - tileStartY)
-  guard rowCount > 0, ops.count > 0 else { return }
-  // print("Drawing wide tile at (\(tileStartX) \(tileStartY))")
+  guard tileWidth > 0, rowCount > 0, ops.count > 0 else { return }
 
-  for i in ops.indices {
+  // Backward pass: track covered 4x4 tiles with a UInt64 mask (64 * 4 = 256 px = WIDE_TILE_WIDTH)
+  // to skip ops wholly hidden under later opaque `.solid` spans and stop once all valid tiles are sealed.
+  let validTiles = (tileWidth + TILE_SIZE - 1) / TILE_SIZE
+  var opaqueMask: UInt64 = ~tileRangeMask(x: 0, w: validTiles)
+  var alive: [16 of UInt64] = .init(repeating: 0)  // up to 1024 ops on stack
+  let trackAlive = ops.count <= 1024
+  var startIndex = 0
+  var k = ops.count - 1
+  while k >= 0 {
+    let mask: UInt64
+    let isOpaqueSolid: Bool
+    switch ops[unchecked: k] {
+    case .solid(let ox, let ow, let source):
+      mask = tileRangeMask(x: Int(ox), w: Int(ow))
+      isOpaqueSolid = source.w >= 255.0
+    case .aa(let ox, let ow, _, _):
+      mask = tileRangeMask(x: Int(ox), w: Int(ow))
+      isOpaqueSolid = false
+    }
+    if (mask & ~opaqueMask) != 0 {
+      if trackAlive {
+        alive[k >> 6] |= UInt64(1) &<< (k & 63)
+      }
+      if isOpaqueSolid {
+        opaqueMask |= mask
+        if opaqueMask == UInt64.max {
+          startIndex = k
+          break
+        }
+      }
+    }
+    k -= 1
+  }
+
+  let row0Base = pixels + tileStartY * stride
+  let fullHeight = rowCount == TILE_SIZE
+  let inv255: Float = 1.0 / 255.0
+
+  for i in startIndex..<ops.count {
+    if trackAlive && (alive[i >> 6] & (UInt64(1) &<< (i & 63))) == 0 { continue }
     switch ops[unchecked: i] {
     case .solid(let x, let w, let source):
       let startX = tileStartX + Int(x) * TILE_SIZE
       let endX = min(startX + Int(w) * TILE_SIZE, width)
-      guard startX < endX else { continue }
+      let count = endX - startX
+      guard count > 0 else { continue }
 
       if source.w >= 255.0 {
         let solidPixel = pack(source)
-        for row in 0..<rowCount {
-          let rowStart = (tileStartY + row) * stride
-          UnsafeMutableBufferPointer(start: pixels + rowStart + startX, count: endX - startX)
-            .update(repeating: solidPixel)
+        let r0 = row0Base + startX
+        if fullHeight {
+          r0.update(repeating: solidPixel, count: count)
+          (r0 + stride).update(repeating: solidPixel, count: count)
+          (r0 + stride * 2).update(repeating: solidPixel, count: count)
+          (r0 + stride * 3).update(repeating: solidPixel, count: count)
+        } else {
+          for row in 0..<rowCount {
+            (r0 + row * stride).update(repeating: solidPixel, count: count)
+          }
         }
       } else {
-        for row in 0..<rowCount {
-          let rowStart = (tileStartY + row) * stride
-          for px in startX..<endX {
-            blend(source, &pixels[rowStart + px], 1.0)
+        let inverse = 1.0 - source.w * inv255
+        let r0 = row0Base + startX
+        if fullHeight {
+          let r1 = r0 + stride
+          let r2 = r1 + stride
+          let r3 = r2 + stride
+          for col in 0..<count {
+            r0[col] = pack(source + unpack(r0[col]) * inverse)
+            r1[col] = pack(source + unpack(r1[col]) * inverse)
+            r2[col] = pack(source + unpack(r2[col]) * inverse)
+            r3[col] = pack(source + unpack(r3[col]) * inverse)
+          }
+        } else {
+          for row in 0..<rowCount {
+            let rp = r0 + row * stride
+            for col in 0..<count {
+              rp[col] = pack(source + unpack(rp[col]) * inverse)
+            }
           }
         }
       }
@@ -256,16 +324,40 @@ func drawWideTile(
     case .aa(let x, let w, let source, let coverage):
       let startX = tileStartX + Int(x) * TILE_SIZE  // actual pixel
       let endX = min(startX + Int(w) * TILE_SIZE, width)
-      // print(" - Executing aa at x=\(startX)...\(endX)")
-      guard startX < endX else { continue }
+      let count = endX - startX
+      guard count > 0 else { continue }
 
-      for column in 0..<(endX - startX) {
-        // column major, 4 rows per pixel column
-        let columnStart = column * TILE_SIZE
-        for row in 0..<rowCount {
+      let srcAlpha = source.w * inv255
+      let r0 = row0Base + startX
+      if fullHeight {
+        let r1 = r0 + stride
+        let r2 = r1 + stride
+        let r3 = r2 + stride
+        let covRaw = UnsafeRawPointer(coverage)
+        let ones = SIMD4<Float>.one
+        let zeros = SIMD4<Float>.zero
+        for col in 0..<count {
           // TODO: fill rule, this is nonzero
-          let opacity = min(abs(coverage[columnStart + row]), 1.0)
-          blend(source, &pixels[(tileStartY + row) * stride + startX + column], opacity)
+          let raw = covRaw.loadUnaligned(fromByteOffset: col * 16, as: SIMD4<Float>.self)
+          let mag = raw.replacing(with: -raw, where: raw .< zeros)
+          let op = mag.replacing(with: ones, where: mag .> ones)
+          if all(op .== zeros) { continue }
+          let inv = ones - op * srcAlpha
+          r0[col] = pack(source * op[0] + unpack(r0[col]) * inv[0])
+          r1[col] = pack(source * op[1] + unpack(r1[col]) * inv[1])
+          r2[col] = pack(source * op[2] + unpack(r2[col]) * inv[2])
+          r3[col] = pack(source * op[3] + unpack(r3[col]) * inv[3])
+        }
+      } else {
+        for col in 0..<count {
+          let columnStart = col * TILE_SIZE
+          for row in 0..<rowCount {
+            // TODO: fill rule, this is nonzero
+            let opacity = min(abs(coverage[columnStart + row]), 1.0)
+            let inverse = 1.0 - opacity * srcAlpha
+            let rp = r0 + row * stride
+            rp[col] = pack(source * opacity + unpack(rp[col]) * inverse)
+          }
         }
       }
     }
