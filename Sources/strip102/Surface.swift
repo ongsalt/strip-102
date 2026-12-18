@@ -25,8 +25,25 @@ public struct Surface: ~Copyable {
     pixels.update(repeating: color.storage)
   }
 
-  public func save(to path: String) throws {
-    try writePng(
-      pixels: UnsafeBufferPointer(pixels), width: width, height: height, stride: stride, to: path)
+  #if ImageIO
+    public func save(to path: String) throws {
+      try writePng(
+        pixels: UnsafeBufferPointer(pixels), width: width, height: height, stride: stride, to: path)
+    }
+  #endif
+
+  /// Moves this surface's pixel buffer into an immutable `Image` with zero copying.
+  public consuming func intoImage(isOpaque: Bool? = nil) -> Image {
+    let buf = pixels
+    let w = width
+    let h = height
+    let s = stride
+    discard self
+    return Image(takingOwnershipOf: buf, width: w, height: h, stride: s, isOpaque: isOpaque)
+  }
+
+  /// Copies this surface's pixels into an immutable `Image`, keeping `self` mutable.
+  public func snapshot(isOpaque: Bool? = nil) -> Image {
+    Image(copying: pixels.span, width: width, height: height, stride: stride, isOpaque: isOpaque)
   }
 }

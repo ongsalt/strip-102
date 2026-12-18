@@ -21,7 +21,11 @@ let package = Package(
                 conversions save once the canvas stops fitting in cache.
                 """
         ),
-        // .default(enabledTraits: ["PixelF32"])
+        .trait(
+            name: "ImageIO",
+            description: "Enable image file decoding (stb_image) and PNG writing (stb_image_write)."
+        ),
+        .default(enabledTraits: ["ImageIO"]),
     ],
     targets: [
         // Targets are the basic building blocks of a package, defining a module or a test suite.
@@ -33,7 +37,7 @@ let package = Package(
             name: "strip102",
             dependencies: [
                 "Cnanosvg",
-                "Cstb",
+                .target(name: "Cstb", condition: .when(traits: ["ImageIO"])),
             ],
             swiftSettings: [
                 .enableExperimentalFeature("Lifetimes")
