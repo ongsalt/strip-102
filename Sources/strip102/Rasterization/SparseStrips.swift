@@ -62,7 +62,7 @@ struct WorkerContext: ~Copyable, Sendable {
 
     let start = strips.count
     generateStrips(
-      tiles: tiles.span, rowBackgrounds: rowBackgrounds.span,
+      tiles: tiles.span, lines: lines.span, rowBackgrounds: rowBackgrounds.span,
       coverageArena: &coverageArena, into: &strips)
     return StripSlice(
       worker: UInt16(workerIndex),
@@ -179,10 +179,20 @@ private func compositeWideTiles(
 }
 
 struct Tile: BitwiseCopyable {
-  let x: UInt16
-  let y: UInt16
-  let line: Line
-  let hasWinding: Bool
+  /// `(UInt32(y) << 16) | UInt32(x)` so a single `<` orders by `(y, x)`.
+  let key: UInt32
+  /// Bit 31: `hasWinding`; bits 0..<31: index into `lines`.
+  private let lineAndWinding: UInt32
+
+  init(x: UInt16, y: UInt16, lineIndex: Int, hasWinding: Bool) {
+    self.key = (UInt32(y) &<< 16) | UInt32(x)
+    self.lineAndWinding = UInt32(truncatingIfNeeded: lineIndex) | (hasWinding ? 0x8000_0000 : 0)
+  }
+
+  var x: UInt16 { UInt16(truncatingIfNeeded: key) }
+  var y: UInt16 { UInt16(truncatingIfNeeded: key &>> 16) }
+  var lineIndex: Int { Int(lineAndWinding & 0x7FFF_FFFF) }
+  var hasWinding: Bool { (lineAndWinding & 0x8000_0000) != 0 }
 }
 
 struct Strip: @unchecked Sendable, BitwiseCopyable {
@@ -215,65 +225,70 @@ private func generateTiles(
 
   for i in lines.indices {
     let line = lines[unchecked: i]
-    // print(line)
+    if line.isPoint { continue }
+
     let yStart = tileIndex(line.start.y)
     let yEnd = tileIndex(line.end.y)
+    let yLo = max(0, min(yStart, yEnd))
+    let yHi = min(yTileCount - 1, max(yStart, yEnd))
 
-    // first bin line by y
-    // for each segment: bin by x
-    let dy = line.end.y - line.start.y
-    let dir = if dy > 0 { 1 } else { -1 }
-    // print("new dy=\(dy) yStart=\(yStart) yEnd=\(yEnd)")
-    for y in stride(from: yStart, through: yEnd, by: dir) {
-      // row outside of viewport: skip
-      guard y >= 0 && y < yTileCount else { continue }
+    // skip offscreen line
+    guard yLo <= yHi else { continue }
 
-      let yBinnedLine = line.crop(y: Float(TILE_SIZE * y)...(Float(TILE_SIZE * (y + 1))))
+    for y in yLo...yHi {
+      let yTop = Float(TILE_SIZE * y)
+      let yBinnedLine = line.crop(y: yTop...(yTop + Float(TILE_SIZE)))
+      if yBinnedLine.isPoint { continue }
 
-      let xStart = tileIndex(yBinnedLine.start.x)
-      let xEnd = tileIndex(yBinnedLine.end.x)
-      let dx = yBinnedLine.end.x - yBinnedLine.start.x
+      let xStart = yBinnedLine.start.x
+      let xEnd = yBinnedLine.end.x
+      let minX = min(xStart, xEnd)
+      let maxX = max(xStart, xEnd)
 
-      let dir = if dx > 0 { 1 } else { -1 }
-      for x in stride(from: xStart, through: xEnd, by: dir) {
-        let xBinnedLine = yBinnedLine.crop(x: Float(TILE_SIZE * x)...(Float(TILE_SIZE * (x + 1))))
-        if xBinnedLine.isPoint { continue }
+      var xLo = tileIndex(minX)
+      var xHi = tileIndex(maxX)
+      // Exclude a right-boundary tile that a non-vertical segment only touches at a single corner.
+      if xStart != xEnd && maxX == Float(TILE_SIZE * xHi) {
+        xHi -= 1
+      }
 
-        let hasWinding =
-          abs(min(xBinnedLine.start.y, xBinnedLine.end.y) - Float(y * TILE_SIZE)) < 0.00001
-
-        if x < 0 {
-          // offscreen left still decides the winding the visible part of the row starts with
-          if hasWinding {
-            rowBackgrounds[y] += xBinnedLine.direction > 0 ? 1 : -1
-          }
-          continue
+      let startsAtTop = yBinnedLine.start.y <= yBinnedLine.end.y
+      let rowTouchesTop =
+        abs((startsAtTop ? yBinnedLine.start.y : yBinnedLine.end.y) - yTop) < 0.00001
+      var topTileX = Int.min
+      if rowTouchesTop {
+        let topX = startsAtTop ? xStart : xEnd
+        let otherX = startsAtTop ? xEnd : xStart
+        topTileX = tileIndex(topX)
+        if topX == Float(TILE_SIZE * topTileX) && otherX < topX {
+          topTileX -= 1
         }
-        // offscreen right: skip
-        if x >= xTileCount { continue }
+        if topTileX < 0 {
+          // offscreen left still decides the winding the visible part of the row starts with
+          rowBackgrounds[y] += line.direction > 0 ? 1 : -1
+        }
+      }
 
-        let tile = Tile(
-          x: UInt16(x),
-          y: UInt16(y),
-          line: xBinnedLine,
-          hasWinding: hasWinding
+      xLo = max(0, xLo)
+      xHi = min(xTileCount - 1, xHi)
+      guard xLo <= xHi else { continue }
+
+      let uy = UInt16(y)
+      for x in xLo...xHi {
+        tiles.append(
+          Tile(x: UInt16(x), y: uy, lineIndex: i, hasWinding: x == topTileX),
+          in: &arena
         )
-        tiles.append(tile, in: &arena)
-        // print(" > \(tile)")
       }
     }
   }
 
-  tiles.sort { a, b in
-    if a.y == b.y {
-      return a.x < b.x
-    }
-    return a.y < b.y
-  }
+  tiles.sort { $0.key < $1.key }
 }
 
 private func generateStrips(
   tiles: Span<Tile>,
+  lines: Span<Line>,
   rowBackgrounds: Span<Int>,
   coverageArena: inout BumpAllocator,
   into strips: inout UniqueArray<Strip>
@@ -297,7 +312,7 @@ private func generateStrips(
     // print("Start tile at \(start) \(tiles[start])")
     while i < tiles.count - 1 {
       if tiles[unchecked: i].hasWinding {
-        winding += tiles[unchecked: i].line.direction > 0 ? 1 : -1
+        winding += lines[unchecked: tiles[unchecked: i].lineIndex].direction > 0 ? 1 : -1
         // print("winding=\(winding)")
       }
 
@@ -317,6 +332,7 @@ private func generateStrips(
     var coverageSpan = coverageBuf.mutableSpan
     computeCoverage4(
       ofContinousTiles: range,
+      lines: lines,
       into: &coverageSpan,
       background: w
     )
@@ -335,6 +351,7 @@ private func generateStrips(
 // of continous tiles
 private func computeCoverage(
   tiles: borrowing Span<Tile>,
+  lines: Span<Line>,
   // inclusive
   tileSize: Int,
   buffer: inout MutableSpan<Float>,  // fill
@@ -346,7 +363,7 @@ private func computeCoverage(
   let stripStartY = Float(tiles[unchecked: 0].y) * Float(TILE_SIZE)
 
   for tile in tiles {
-    let line = tile.line
+    let line = lines[unchecked: tile.lineIndex]
     // hoisted
     let invDy = 1 / (line.end.y - line.start.y)
     guard invDy.isFinite else { continue }
@@ -413,6 +430,7 @@ private func clamp(_ v: SIMD4<Float>, _ lo: SIMD4<Float>, _ hi: SIMD4<Float>) ->
 // simd, work only for tile size 4x4
 private func computeCoverage4(
   ofContinousTiles tiles: borrowing Span<Tile>,
+  lines: Span<Line>,
   into output: inout MutableSpan<Float>,
   background: Int,
 ) {
@@ -439,7 +457,7 @@ private func computeCoverage4(
       let tile = tiles[unchecked: i]
       i += 1
 
-      let line = tile.line
+      let line = lines[unchecked: tile.lineIndex]
       let dy = line.end.y - line.start.y
       let invDy = 1 / dy
       // skip horizontal (dy around 0)
@@ -466,7 +484,10 @@ private func computeCoverage4(
       // the loop below cant handle this cuz slope will be infinity (or huge)
       // and we dont need to actually loop becuase the line is at most 1 pixel wide
       if isVertical {
-        let localX = relSx + dx * 0.5
+        // Evaluate x at the tile-clipped vertical midpoint since `line` is uncropped.
+        let yLo = max(min(relSy, relEy), 0)
+        let yHi = min(max(relSy, relEy), Float(TILE_SIZE))
+        let localX = relSx + (0.5 * (yLo + yHi) - relSy) * invSlope
         if localX >= 0 && localX < 4 {
           let lx = Int(localX)
           let xMid = localX - Float(lx)
@@ -507,4 +528,3 @@ private func computeCoverage4(
     }
   }
 }
-
