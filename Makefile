@@ -20,6 +20,13 @@ bench_compare_native: compile_native
 	@for f in $(ALGOS); do echo "== $$f MT 1x"; Demo/.build/release/Demo tiger.svg --bench --fill $$f | head -n 2; done
 	@for f in $(ALGOS); do echo "== $$f ST 1x"; Demo/.build/release/Demo tiger.svg --bench --fill $$f --threads 1 | head -n 2; done
 
+compile_cairo:
+	@mkdir -p .build
+	gcc -O3 bench_cairo.c -o .build/bench_cairo $$(pkg-config --cflags --libs cairo) -lm
+
+bench_cairo: compile_cairo
+	.build/bench_cairo tiger.svg 1.0 1000
+
 bench: compile
 	perf record -o perf/sparse-strip.data --call-graph dwarf Demo/.build/release/Demo tiger.svg --bench --fill sparse-strip
 	perf record -o perf/banded.data --call-graph dwarf Demo/.build/release/Demo tiger.svg --bench --fill banded-scanline
