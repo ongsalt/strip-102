@@ -187,9 +187,7 @@ private func renderWith(
   let width = Int(svg.width.rounded(.up))
   let height = Int(svg.height.rounded(.up))
   var rec = Recording()
-  for (path, color) in svg.shapes {
-    rec.fill(path, color: color)
-  }
+  svg.record(into: &rec)
 
   let ref = svg.rasterize(scale: 1.0, algorithm: .bandedScanline, threads: 4)
   for algo in FillAlgorithm.allCases {

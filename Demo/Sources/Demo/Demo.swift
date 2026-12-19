@@ -77,7 +77,7 @@ func importSvg(
     let clock = ContinuousClock()
     let start = clock.now
 
-    let svg = try SVG(contentsOfFile: filename, verbose: true)
+    let svg = try SVG(contentsOfFile: filename)
     let surface = svg.rasterize(scale: scale, algorithm: algorithm, threads: threads)
 
     let pngPath =

@@ -10,7 +10,6 @@ func benchSvg(
   threads: Int? = nil
 ) throws {
   let svg = try SVG(contentsOfFile: filename)
-  let drawList = svg.shapes
 
   let width = Int((svg.width * scale).rounded(.up))
   let height = Int((svg.height * scale).rounded(.up))
@@ -18,9 +17,7 @@ func benchSvg(
   let renderer = Renderer(fillAlgorithm: algorithm, threads: threads)
   let transform = Affine.identity.scaled(x: scale, y: scale)
   var recording = Recording()
-  for (path, color) in drawList {
-    recording.fill(path, color: color, transform: transform)
-  }
+  svg.record(into: &recording, transform: transform)
 
   let clock = ContinuousClock()
   var durations: [Duration] = []
