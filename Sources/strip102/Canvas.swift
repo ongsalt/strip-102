@@ -8,7 +8,14 @@ struct DrawOp: Sendable {
   var path: Path
   var color: Color
   var transform: Affine
-  var fillRule: FillRule = .nonZero
+  var style: DrawStyle = .fill(.nonZero)
+
+  var fillRule: FillRule {
+    switch style {
+    case .fill(let rule): rule
+    case .stroke: .nonZero
+    }
+  }
 }
 
 // MARK: - Recording
@@ -26,7 +33,13 @@ public struct Recording: Sendable {
   public mutating func fill(
     _ path: Path, color: Color, transform: Affine = .identity, fillRule: FillRule = .nonZero
   ) {
-    ops.append(DrawOp(path: path, color: color, transform: transform, fillRule: fillRule))
+    ops.append(DrawOp(path: path, color: color, transform: transform, style: .fill(fillRule)))
+  }
+
+  public mutating func stroke(
+    _ path: Path, color: Color, style: Stroke = Stroke(), transform: Affine = .identity
+  ) {
+    ops.append(DrawOp(path: path, color: color, transform: transform, style: .stroke(style)))
   }
 
   public mutating func clear(keepingCapacity: Bool = true) {
@@ -169,6 +182,13 @@ public struct Canvas {
     _ path: Path, color: Color, fillRule: FillRule = .nonZero, transform: Affine? = nil
   ) {
     recording.fill(path, color: color, transform: transform ?? self.transform, fillRule: fillRule)
+  }
+
+  /// Pass `transform` to override `self.transform` for this op alone.
+  public mutating func stroke(
+    _ path: Path, color: Color, style: Stroke = Stroke(), transform: Affine? = nil
+  ) {
+    recording.stroke(path, color: color, style: style, transform: transform ?? self.transform)
   }
 
   public mutating func discard() { recording.clear() }

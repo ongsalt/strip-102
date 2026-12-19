@@ -46,6 +46,7 @@ Target: x86_64-unknown-linux-gnu
 
 
 ## Todo
+- handle fill rule
 - raster with background color (so no .clear)
 - fast path for rect
 - stroke
