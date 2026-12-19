@@ -106,11 +106,14 @@ struct SparseStripCache: ~Copyable {
 func fillSparseStrips(
   ops: Span<DrawOp>,
   into target: inout SurfaceView,
-  cache: inout SparseStripCache
+  cache: inout SparseStripCache,
+  background: Color? = nil
 ) {
   let width = target.width
   let height = target.height
   guard width > 0, height > 0, ops.count > 0 else { return }
+  // TODO: load background into 256x8 per worker scratch in target colorspace
+  let clearPixel: Pixel? = background?.storage(in: target.colorSpace)
   defer { cache.resetFrame() }
 
   let threads = cache.workers.count
@@ -140,7 +143,8 @@ func fillSparseStrips(
     workers: cache.workers.span,
     wideTileArena: &cache.wideTileArena,
     into: &target,
-    threads: threads
+    threads: threads,
+    clearPixel: clearPixel
   )
 }
 
@@ -150,7 +154,8 @@ private func compositeWideTiles(
   workers: Span<WorkerContext>,
   wideTileArena: inout BumpAllocator,
   into target: inout SurfaceView,
-  threads: Int
+  threads: Int,
+  clearPixel: Pixel?
 ) {
   let width = target.width
   let height = target.height
@@ -180,7 +185,8 @@ private func compositeWideTiles(
       drawWideTile(
         x: x, y: y,
         ops: allCommands.extracting(offsets[unchecked: i]..<offsets[unchecked: i + 1]),
-        pixels: buffer.baseAddress!, width: width, height: height, stride: stride)
+        pixels: buffer.baseAddress!, width: width, height: height, stride: stride,
+        clearPixel: clearPixel)
     }
   }
 }

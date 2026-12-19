@@ -159,13 +159,17 @@ final class BandedScanlineRenderer: @unchecked Sendable {
 
   func rasterize(
     ops: Span<DrawOp>,
-    into target: inout SurfaceView
+    into target: inout SurfaceView,
+    background: Color? = nil
   ) {
     let width = target.width
     let height = target.height
     let stride = target.stride
     let colorSpace = target.colorSpace
     guard width > 0, height > 0, ops.count > 0 else { return }
+
+    let clearPixel: Pixel? = background?.storage(in: colorSpace)
+    let bandCount = (height + BAND_HEIGHT - 1) / BAND_HEIGHT
     ensureScratch(width: width)
 
     for t in 0..<coreCount {
@@ -173,7 +177,6 @@ final class BandedScanlineRenderer: @unchecked Sendable {
     }
     jobArena.reset()
 
-    let bandCount = (height + BAND_HEIGHT - 1) / BAND_HEIGHT
     let jobs = jobArena.allocate(BandJob.self, count: ops.count)
 
     // flatten and bin every op in parallel straight into per-worker frame arenas (zero heap allocs)
@@ -212,6 +215,12 @@ final class BandedScanlineRenderer: @unchecked Sendable {
         let bandTop = band * BAND_HEIGHT
         let rowCount = min(BAND_HEIGHT, height - bandTop)
         guard rowCount > 0 else { return }
+
+        if let clearPixel {
+          for r in 0..<rowCount {
+            (pixels + (bandTop + r) * stride).update(repeating: clearPixel, count: width)
+          }
+        }
 
         let base = scratch[thread].baseAddress!
         let fill = base

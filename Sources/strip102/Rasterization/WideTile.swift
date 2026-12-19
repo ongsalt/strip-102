@@ -230,13 +230,34 @@ func drawWideTile(
   pixels: UnsafeMutablePointer<Pixel>,  // row major tho
   width: Int,
   height: Int,
-  stride: Int
+  stride: Int,
+  clearPixel: Pixel? = nil
 ) {
   let tileStartX = x * WIDE_TILE_WIDTH
   let tileStartY = y * TILE_SIZE
   let tileWidth = min(WIDE_TILE_WIDTH, width - tileStartX)
   let rowCount = min(TILE_SIZE, height - tileStartY)
-  guard tileWidth > 0, rowCount > 0, ops.count > 0 else { return }
+  guard tileWidth > 0, rowCount > 0 else { return }
+
+  let row0Base = pixels + tileStartY * stride
+  let fullHeight = rowCount == TILE_SIZE
+
+  if ops.count == 0 {
+    if let clearPixel {
+      let r0 = row0Base + tileStartX
+      if fullHeight {
+        r0.update(repeating: clearPixel, count: tileWidth)
+        (r0 + stride).update(repeating: clearPixel, count: tileWidth)
+        (r0 + stride * 2).update(repeating: clearPixel, count: tileWidth)
+        (r0 + stride * 3).update(repeating: clearPixel, count: tileWidth)
+      } else {
+        for row in 0..<rowCount {
+          (r0 + row * stride).update(repeating: clearPixel, count: tileWidth)
+        }
+      }
+    }
+    return
+  }
 
   // Backward pass: track covered 4x4 tiles with a UInt64 mask (64 * 4 = 256 px = WIDE_TILE_WIDTH)
   // to skip ops wholly hidden under later opaque `.solid` spans and stop once all valid tiles are sealed.
@@ -272,8 +293,22 @@ func drawWideTile(
     k -= 1
   }
 
-  let row0Base = pixels + tileStartY * stride
-  let fullHeight = rowCount == TILE_SIZE
+  // Skip clearing when later opaque `.solid` spans already overwrite every valid tile in this
+  // wide tile; otherwise initialize the tile in place while it is hot in L1/L2.
+  if let clearPixel, opaqueMask != UInt64.max {
+    let r0 = row0Base + tileStartX
+    if fullHeight {
+      r0.update(repeating: clearPixel, count: tileWidth)
+      (r0 + stride).update(repeating: clearPixel, count: tileWidth)
+      (r0 + stride * 2).update(repeating: clearPixel, count: tileWidth)
+      (r0 + stride * 3).update(repeating: clearPixel, count: tileWidth)
+    } else {
+      for row in 0..<rowCount {
+        (r0 + row * stride).update(repeating: clearPixel, count: tileWidth)
+      }
+    }
+  }
+
   let inv255: Float = 1.0 / 255.0
 
   for i in startIndex..<ops.count {

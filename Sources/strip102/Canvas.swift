@@ -57,10 +57,14 @@ private enum RasterizerBackend: ~Copyable {
 
   mutating func rasterize(
     ops: Span<DrawOp>,
-    into target: inout SurfaceView
+    into target: inout SurfaceView,
+    background: Color?
   ) {
     switch consume self {
     case .scanline(var arena):
+      if let background {
+        target.clear(to: background)
+      }
       for i in ops.indices {
         fillScanline(
           path: ops[unchecked: i].path,
@@ -72,14 +76,14 @@ private enum RasterizerBackend: ~Copyable {
       }
       self = .scanline(arena)
     case .sparseStrip(var cache):
-      fillSparseStrips(ops: ops, into: &target, cache: &cache)
+      fillSparseStrips(ops: ops, into: &target, cache: &cache, background: background)
       self = .sparseStrip(cache)
     case .bandedScanline(let renderer):
       self = .bandedScanline(renderer)
-      renderer.rasterize(ops: ops, into: &target)
+      renderer.rasterize(ops: ops, into: &target, background: background)
     case .sbir(let renderer):
       self = .sbir(renderer)
-      renderer.rasterize(ops: ops, into: &target)
+      renderer.rasterize(ops: ops, into: &target, background: background)
     }
   }
 }
@@ -88,12 +92,14 @@ private enum RasterizerBackend: ~Copyable {
 /// warm across frames, resizes, and target surfaces.
 public final class Renderer {
   public let fillAlgorithm: FillAlgorithm
+  private let threadCount: Int
   private var backend: RasterizerBackend
 
   public init(fillAlgorithm: FillAlgorithm = .default, threads: Int? = nil) {
     if let threads { precondition(threads > 0, "threads must be positive") }
     let threadCount = threads ?? max(1, getRealCoreCount())
     self.fillAlgorithm = fillAlgorithm
+    self.threadCount = fillAlgorithm == .scanline ? 1 : threadCount
     self.backend =
       switch fillAlgorithm {
       case .scanline: .scanline(BumpAllocator())
@@ -104,15 +110,29 @@ public final class Renderer {
   }
 
   /// Rasterizes `recording` into `target` without modifying or clearing `recording`.
-  public func render(_ recording: borrowing Recording, into target: inout SurfaceView) {
-    guard target.width > 0, target.height > 0, !recording.ops.isEmpty else { return }
-    backend.rasterize(ops: recording.ops.span, into: &target)
+  public func render(
+    _ recording: borrowing Recording,
+    into target: inout SurfaceView,
+    background: Color? = nil
+  ) {
+    guard target.width > 0, target.height > 0 else { return }
+    if recording.ops.isEmpty {
+      if let background {
+        target.clear(to: background, threads: threadCount)
+      }
+      return
+    }
+    backend.rasterize(ops: recording.ops.span, into: &target, background: background)
   }
 
   /// Rasterizes `recording` into `surface` without modifying or clearing `recording`.
-  public func render(_ recording: borrowing Recording, into surface: inout Surface) {
+  public func render(
+    _ recording: borrowing Recording,
+    into surface: inout Surface,
+    background: Color? = nil
+  ) {
     var view = surface.view
-    render(recording, into: &view)
+    render(recording, into: &view, background: background)
   }
 
   /// Rasterizes `recording` into an arbitrary pixel buffer without clearing `recording`.
@@ -123,11 +143,12 @@ public final class Renderer {
     width: Int,
     height: Int,
     stride: Int? = nil,
-    colorSpace: ColorSpace = .srgb
+    colorSpace: ColorSpace = .srgb,
+    background: Color? = nil
   ) {
     var view = SurfaceView(
       &pixels, width: width, height: height, stride: stride, colorSpace: colorSpace)
-    render(recording, into: &view)
+    render(recording, into: &view, background: background)
   }
 }
 
@@ -139,6 +160,7 @@ public struct Canvas {
   public var recording: Recording
   public let renderer: Renderer
   public var transform: Affine
+  public var background: Color? = nil
 
   private var transformStack: [Affine] = []
 
@@ -191,16 +213,28 @@ public struct Canvas {
     recording.stroke(path, color: color, style: style, transform: transform ?? self.transform)
   }
 
-  public mutating func discard() { recording.clear() }
+  /// Schedules a surface clear to `color` on the next `render(into:)` and discards any earlier
+  /// pending ops (since they would be overwritten by the clear).
+  public mutating func clear(to color: Color = .transparent) {
+    recording.clear()
+    background = color
+  }
+
+  public mutating func discard() {
+    recording.clear()
+    background = nil
+  }
 
   public mutating func render(into target: inout SurfaceView) {
-    renderer.render(recording, into: &target)
+    renderer.render(recording, into: &target, background: background)
     recording.clear()
+    background = nil
   }
 
   public mutating func render(into surface: inout Surface) {
-    renderer.render(recording, into: &surface)
+    renderer.render(recording, into: &surface, background: background)
     recording.clear()
+    background = nil
   }
 
   public mutating func render(
@@ -212,7 +246,8 @@ public struct Canvas {
   ) {
     renderer.render(
       recording, into: &pixels, width: width, height: height, stride: stride,
-      colorSpace: colorSpace)
+      colorSpace: colorSpace, background: background)
     recording.clear()
+    background = nil
   }
 }

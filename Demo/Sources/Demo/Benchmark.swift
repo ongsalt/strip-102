@@ -25,8 +25,7 @@ func benchSvg(
 
   for _ in 0..<iterations {
     let start = clock.now
-    surface.clear()
-    renderer.render(recording, into: &surface)
+    renderer.render(recording, into: &surface, background: .transparent)
     durations.append(clock.now - start)
   }
 

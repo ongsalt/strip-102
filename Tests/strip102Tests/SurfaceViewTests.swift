@@ -108,6 +108,51 @@ import Testing
   #expect(snap[0, 0] == Color.teal.storage(in: .displayP3))
 }
 
+@Test func renderBackgroundMatchesClearPlusLoadAcrossAllAlgorithms() {
+  var rec = Recording()
+  rec.fill(
+    Path { p in
+      p.move(to: Point(10, 10))
+      p.line(to: Point(50, 12))
+      p.line(to: Point(48, 52))
+      p.line(to: Point(12, 48))
+      p.close()
+    }, color: Color(.srgb, red: 0.9, green: 0.2, blue: 0.1, alpha: 0.6))
+
+  let emptyRec = Recording()
+
+  for bg: Color in [.transparent, .white, .teal] {
+    var ref = Surface(width: 64, height: 64)
+    ref.clear(to: bg)
+    Renderer(fillAlgorithm: .scanline, threads: 1).render(rec, into: &ref)
+
+    for algo in FillAlgorithm.allCases {
+      let renderer = Renderer(fillAlgorithm: algo, threads: 2)
+      var surf = Surface(width: 64, height: 64)
+      // Pre-fill with garbage color to prove `background:` actually overwrites every pixel.
+      surf.clear(to: .magentaLike)
+      renderer.render(rec, into: &surf, background: bg)
+
+      var maxDiff = 0
+      for i in 0..<ref.pixels.count {
+        let a = ref.pixels[i]
+        let b = surf.pixels[i]
+        maxDiff = max(
+          maxDiff,
+          abs(Int(a.x) - Int(b.x)), abs(Int(a.y) - Int(b.y)),
+          abs(Int(a.z) - Int(b.z)), abs(Int(a.w) - Int(b.w)))
+      }
+      #expect(maxDiff <= 2, "algo=\(algo) bg=\(bg) maxDiff=\(maxDiff)")
+
+      // Empty recording with `background:` must still clear the entire surface.
+      surf.clear(to: .magentaLike)
+      renderer.render(emptyRec, into: &surf, background: bg)
+      let expected = bg.storage(in: .srgb)
+      #expect(surf.pixels[0] == expected && surf.pixels[64 * 64 - 1] == expected)
+    }
+  }
+}
+
 private extension Color {
   static let magentaLike = Color(.srgb, red: 0.9, green: 0.1, blue: 0.8, alpha: 1.0)
 }

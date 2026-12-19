@@ -78,6 +78,38 @@ public struct SurfaceView: ~Copyable, ~Escapable {
     }
   }
 
+  /// Parallel row-chunked clear for multi-threaded renderers (e.g. empty `Recording` with a
+  /// `background` color).
+  mutating func clear(to color: Color, threads: Int) {
+    if threads <= 1 || height < 16 {
+      clear(to: color)
+      return
+    }
+    guard width > 0, height > 0 else { return }
+    let value = color.storage(in: colorSpace)
+    let w = width
+    let h = height
+    let s = stride
+    let workers = min(threads, h)
+    let chunk = (h + workers - 1) / workers
+    pixels.withUnsafeMutableBufferPointer { buf in
+      guard let base = buf.baseAddress else { return }
+      nonisolated(unsafe) let basePtr = base
+      parallelFor(count: workers, threads: workers) { task, _ in
+        let y0 = task * chunk
+        let y1 = min(y0 + chunk, h)
+        guard y0 < y1 else { return }
+        if s == w {
+          (basePtr + y0 * s).update(repeating: value, count: (y1 - y0) * w)
+        } else {
+          for y in y0..<y1 {
+            (basePtr + y * s).update(repeating: value, count: w)
+          }
+        }
+      }
+    }
+  }
+
   /// Returns a zero-copy mutable sub-rectangle sharing this view's `stride` and `colorSpace`.
   @_lifetime(&self)
   public mutating func cropped(x: Int, y: Int, width: Int, height: Int) -> SurfaceView {

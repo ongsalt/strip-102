@@ -206,7 +206,8 @@ final class SBIRRenderer: @unchecked Sendable {
 
   func rasterize(
     ops: Span<DrawOp>,
-    into target: inout SurfaceView
+    into target: inout SurfaceView,
+    background: Color? = nil
   ) {
     let width = target.width
     let height = target.height
@@ -214,6 +215,9 @@ final class SBIRRenderer: @unchecked Sendable {
     let colorSpace = target.colorSpace
     let opCount = ops.count
     guard width > 0, height > 0, opCount > 0 else { return }
+
+    let clearPixel: Pixel? = background?.storage(in: colorSpace)
+    let clearPixelF: PixelF? = background?.pixel(in: colorSpace)
 
     let wideTileXCount = (width + SBIR_WIDE_W - 1) / SBIR_WIDE_W
     let wideTileYCount = (height + SBIR_TILE_H - 1) / SBIR_TILE_H
@@ -271,11 +275,23 @@ final class SBIRRenderer: @unchecked Sendable {
     target.pixels.withUnsafeMutableBufferPointer { pixBuf in
       nonisolated(unsafe) let pixPtr = pixBuf.baseAddress!
       parallelFor(count: totalWideTiles, threads: coreCount) { wtIndex, thread in
-        let entries = dirPtr[wtIndex]
-        guard !entries.isEmpty else { return }
-
         let wx = wtIndex % wideTileXCount
         let wy = wtIndex / wideTileXCount
+        let entries = dirPtr[wtIndex]
+        if entries.isEmpty {
+          if let clearPixel {
+            let tileStartX = wx * SBIR_WIDE_W
+            let tileStartY = wy * SBIR_TILE_H
+            let tileWidth = min(SBIR_WIDE_W, width - tileStartX)
+            let rowCount = min(SBIR_TILE_H, height - tileStartY)
+            for r in 0..<rowCount {
+              (pixPtr + (tileStartY + r) * stride + tileStartX).update(
+                repeating: clearPixel, count: tileWidth)
+            }
+          }
+          return
+        }
+
         executeWideTileFTB(
           wx: wx,
           wy: wy,
@@ -285,7 +301,9 @@ final class SBIRRenderer: @unchecked Sendable {
           pixels: pixPtr,
           width: width,
           height: height,
-          stride: stride
+          stride: stride,
+          clearPixel: clearPixel,
+          clearPixelF: clearPixelF
         )
       }
     }
@@ -1802,7 +1820,9 @@ private func executeWideTileFTB(
   pixels: UnsafeMutablePointer<Pixel>,
   width: Int,
   height: Int,
-  stride: Int
+  stride: Int,
+  clearPixel: Pixel?,
+  clearPixelF: PixelF?
 ) {
   let tileStartX = wx * SBIR_WIDE_W
   let tileStartY = wy * SBIR_TILE_H
@@ -2090,9 +2110,33 @@ private func executeWideTileFTB(
   }
 
   // 5. Epilogue Flush
+  // When clearing to a known background color, fill untouched blocks directly and blend unsealed
+  // blocks against `clearPixelF` without reading the framebuffer.
+  if let clearPixel {
+    var untouched = validBlocksMask & ~touchedMask
+    while untouched != 0 {
+      let b = untouched.trailingZeroBitCount
+      untouched &= untouched &- 1
+      let startX = tileStartX + b * SBIR_BLOCK_W
+      let validCols = min(SBIR_BLOCK_W, width - startX)
+      guard validCols > 0 else { continue }
+      for r in 0..<rowCount {
+        (pixels + (tileStartY + r) * stride + startX).update(
+          repeating: clearPixel, count: validCols)
+      }
+    }
+  }
+
   var flushMask = touchedMask & ~directWrittenMask
   let v255 = SIMD4<Float>(repeating: 255.0)
   let vOnes = SIMD4<Float>(repeating: 1.0)
+  let hasClear = clearPixelF != nil
+  let bgF = clearPixelF ?? .zero
+  let bgNonZero = hasClear && bgF != .zero
+  let bgR = SIMD4<Float>(repeating: bgF.x)
+  let bgG = SIMD4<Float>(repeating: bgF.y)
+  let bgB = SIMD4<Float>(repeating: bgF.z)
+  let bgA = SIMD4<Float>(repeating: bgF.w)
 
   while flushMask != 0 {
     let b = flushMask.trailingZeroBitCount
@@ -2114,9 +2158,19 @@ private func executeWideTileFTB(
         let accT = rp[3]
         let accA = (vOnes - accT) * v255
         let dstRow = pixels + (tileStartY + r) * stride + startX
-        if isSealed {
+        if isSealed || (hasClear && !bgNonZero) {
           for k in 0..<validCols {
             dstRow[k] = PixelF(accR[k], accG[k], accB[k], accA[k])
+          }
+        } else if bgNonZero {
+          for k in 0..<validCols {
+            let t = accT[k]
+            dstRow[k] = PixelF(
+              accR[k] + t * bgF.x,
+              accG[k] + t * bgF.y,
+              accB[k] + t * bgF.z,
+              accA[k] + t * bgF.w
+            )
           }
         } else {
           for k in 0..<validCols {
@@ -2143,17 +2197,26 @@ private func executeWideTileFTB(
           let dstRaw = UnsafeMutableRawPointer(pixels + (tileStartY + r) * stride + startX)
 
           if !isSealed {
-            let dstPacked = dstRaw.loadUnaligned(as: SIMD4<UInt32>.self)
-            if dstPacked != .zero {
-              let maskFF = SIMD4<UInt32>(repeating: 0xFF)
-              let dR = SIMD4<Float>(dstPacked & maskFF)
-              let dG = SIMD4<Float>((dstPacked &>> 8) & maskFF)
-              let dB = SIMD4<Float>((dstPacked &>> 16) & maskFF)
-              let dA = SIMD4<Float>((dstPacked &>> 24) & maskFF)
-              outR += accT * dR
-              outG += accT * dG
-              outB += accT * dB
-              outA += accT * dA
+            if hasClear {
+              if bgNonZero {
+                outR += accT * bgR
+                outG += accT * bgG
+                outB += accT * bgB
+                outA += accT * bgA
+              }
+            } else {
+              let dstPacked = dstRaw.loadUnaligned(as: SIMD4<UInt32>.self)
+              if dstPacked != .zero {
+                let maskFF = SIMD4<UInt32>(repeating: 0xFF)
+                let dR = SIMD4<Float>(dstPacked & maskFF)
+                let dG = SIMD4<Float>((dstPacked &>> 8) & maskFF)
+                let dB = SIMD4<Float>((dstPacked &>> 16) & maskFF)
+                let dA = SIMD4<Float>((dstPacked &>> 24) & maskFF)
+                outR += accT * dR
+                outG += accT * dG
+                outB += accT * dB
+                outA += accT * dA
+              }
             }
           }
 
@@ -2173,14 +2236,23 @@ private func executeWideTileFTB(
           let dstRow = pixels + (tileStartY + r) * stride + startX
 
           if !isSealed {
-            for k in 0..<validCols {
-              let d = dstRow[k]
-              if d != .zero {
-                let t = accT[k]
-                outR[k] += t * Float(d.x)
-                outG[k] += t * Float(d.y)
-                outB[k] += t * Float(d.z)
-                outA[k] += t * Float(d.w)
+            if hasClear {
+              if bgNonZero {
+                outR += accT * bgR
+                outG += accT * bgG
+                outB += accT * bgB
+                outA += accT * bgA
+              }
+            } else {
+              for k in 0..<validCols {
+                let d = dstRow[k]
+                if d != .zero {
+                  let t = accT[k]
+                  outR[k] += t * Float(d.x)
+                  outG[k] += t * Float(d.y)
+                  outB[k] += t * Float(d.z)
+                  outA[k] += t * Float(d.w)
+                }
               }
             }
           }
