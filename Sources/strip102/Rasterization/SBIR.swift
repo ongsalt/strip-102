@@ -613,14 +613,15 @@ private func ingestOp(
           var writer = SBIRStrokeLineWriter(
             fWidth: fWidth, fHeight: fHeight,
             bounds: boundsPtr, prims: primsPtr, frame: framePtr)
-          op.path.writeStrokedLines(
-            stroke: stroke, transform: op.transform,
+          op.shape.writeLines(
+            style: .stroke(stroke), transform: op.transform,
             tolerance: defaultFlattenTolerance, into: &writer)
         }
       }
     }
   } else {
-    let opsSpan = op.path.operations.span
+    let fallbackPath = op.shape.makePath()
+    let opsSpan = fallbackPath.operations.span
     var currentPoint: Point = .zero
     var subPathStart: Point = .zero
     var hasSubPath = false

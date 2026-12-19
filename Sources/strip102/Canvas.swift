@@ -5,7 +5,7 @@ public enum FillRule: Sendable, Equatable, BitwiseCopyable {
 
 /// Transform is baked in at record time so later transform changes do not retroactively move it.
 struct DrawOp: Sendable {
-  var path: Path
+  var shape: Shape
   var color: Color
   var transform: Affine
   var style: DrawStyle = .fill(.nonZero)
@@ -31,15 +31,30 @@ public struct Recording: Sendable {
   public init() {}
 
   public mutating func fill(
-    _ path: Path, color: Color, transform: Affine = .identity, fillRule: FillRule = .nonZero
+    _ shape: some ShapeConvertible,
+    color: Color,
+    transform: Affine = .identity,
+    fillRule: FillRule = .nonZero
   ) {
-    ops.append(DrawOp(path: path, color: color, transform: transform, style: .fill(fillRule)))
+    ops.append(
+      DrawOp(shape: shape.asShape, color: color, transform: transform, style: .fill(fillRule)))
   }
 
   public mutating func stroke(
-    _ path: Path, color: Color, style: Stroke = Stroke(), transform: Affine = .identity
+    _ shape: some ShapeConvertible,
+    color: Color,
+    style: Stroke = Stroke(),
+    transform: Affine = .identity
   ) {
-    ops.append(DrawOp(path: path, color: color, transform: transform, style: .stroke(style)))
+    ops.append(
+      DrawOp(shape: shape.asShape, color: color, transform: transform, style: .stroke(style)))
+  }
+
+  public mutating func strokeLine(
+    from start: Point, to end: Point, color: Color, style: Stroke = Stroke(),
+    transform: Affine = .identity
+  ) {
+    stroke(Line(start, end), color: color, style: style, transform: transform)
   }
 
   public mutating func clear(keepingCapacity: Bool = true) {
@@ -66,8 +81,9 @@ private enum RasterizerBackend: ~Copyable {
         target.clear(to: background)
       }
       for i in ops.indices {
+        let path = ops[unchecked: i].shape.makePath()
         fillScanline(
-          path: ops[unchecked: i].path,
+          path: path,
           color: ops[unchecked: i].color,
           transform: ops[unchecked: i].transform,
           style: ops[unchecked: i].style,
@@ -201,16 +217,30 @@ public struct Canvas {
 
   /// Pass `transform` to override `self.transform` for this op alone.
   public mutating func fill(
-    _ path: Path, color: Color, fillRule: FillRule = .nonZero, transform: Affine? = nil
+    _ shape: some ShapeConvertible,
+    color: Color,
+    fillRule: FillRule = .nonZero,
+    transform: Affine? = nil
   ) {
-    recording.fill(path, color: color, transform: transform ?? self.transform, fillRule: fillRule)
+    recording.fill(shape, color: color, transform: transform ?? self.transform, fillRule: fillRule)
   }
 
   /// Pass `transform` to override `self.transform` for this op alone.
   public mutating func stroke(
-    _ path: Path, color: Color, style: Stroke = Stroke(), transform: Affine? = nil
+    _ shape: some ShapeConvertible,
+    color: Color,
+    style: Stroke = Stroke(),
+    transform: Affine? = nil
   ) {
-    recording.stroke(path, color: color, style: style, transform: transform ?? self.transform)
+    recording.stroke(shape, color: color, style: style, transform: transform ?? self.transform)
+  }
+
+  public mutating func strokeLine(
+    from start: Point, to end: Point, color: Color, style: Stroke = Stroke(),
+    transform: Affine? = nil
+  ) {
+    recording.strokeLine(
+      from: start, to: end, color: color, style: style, transform: transform ?? self.transform)
   }
 
   /// Schedules a surface clear to `color` on the next `render(into:)` and discards any earlier

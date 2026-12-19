@@ -186,7 +186,7 @@ final class BandedScanlineRenderer: @unchecked Sendable {
       parallelFor(count: ops.count, threads: coreCount) { i, thread in
         workersPtr[thread].scratch.reset()
         let lines = workersPtr[thread].scratch.buildArray(Line.self, capacity: 256) { writer in
-          ops[unchecked: i].path.writeLines(
+          ops[unchecked: i].shape.writeLines(
             style: ops[unchecked: i].style,
             transform: ops[unchecked: i].transform,
             tolerance: defaultFlattenTolerance,

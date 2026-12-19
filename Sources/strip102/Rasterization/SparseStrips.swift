@@ -59,7 +59,7 @@ struct WorkerContext: ~Copyable, Sendable {
     resetOp(yTileCount: yTileCount)
 
     let lines = scratchArena.buildArray(Line.self, capacity: 256) { writer in
-      op.path.writeLines(style: op.style, transform: op.transform, tolerance: 0.1, into: &writer)
+      op.shape.writeLines(style: op.style, transform: op.transform, tolerance: 0.1, into: &writer)
     }
     var tiles = BumpArray<Tile>(capacity: 512, in: &scratchArena)
     let sortedTiles = generateTiles(
