@@ -111,7 +111,7 @@ public func fillScanline(
 ) {
   var arena = BumpAllocator()
   fillScanline(
-    path: path, color: color, transform: transform, fillRule: fillRule,
+    path: path, color: color, transform: transform, style: .fill(fillRule),
     into: &target, arena: &arena)
 }
 
@@ -136,10 +136,15 @@ func fillScanline(
   path: borrowing Path,
   color: borrowing Color,
   transform: Affine = .identity,
-  fillRule: FillRule = .nonZero,
+  style: DrawStyle = .fill(.nonZero),
   into target: inout SurfaceView,
   arena: inout BumpAllocator
 ) {
+  let fillRule: FillRule =
+    switch style {
+    case .fill(let rule): rule
+    case .stroke: .nonZero
+    }
   let width = target.width
   let height = target.height
   let stride = target.stride
@@ -150,7 +155,8 @@ func fillScanline(
   defer { arena.rewind(to: saved) }
 
   let lines = arena.buildArray(Line.self, capacity: 256) { writer in
-    path.writeLines(transform: transform, tolerance: defaultFlattenTolerance, into: &writer)
+    path.writeLines(
+      style: style, transform: transform, tolerance: defaultFlattenTolerance, into: &writer)
   }
   guard !lines.isEmpty else { return }
 

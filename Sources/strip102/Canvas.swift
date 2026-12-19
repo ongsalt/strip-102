@@ -66,7 +66,7 @@ private enum RasterizerBackend: ~Copyable {
           path: ops[unchecked: i].path,
           color: ops[unchecked: i].color,
           transform: ops[unchecked: i].transform,
-          fillRule: ops[unchecked: i].fillRule,
+          style: ops[unchecked: i].style,
           into: &target,
           arena: &arena)
       }

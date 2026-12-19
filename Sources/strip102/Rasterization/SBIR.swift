@@ -574,125 +574,154 @@ private func ingestOp(
   var prims = BumpArray<SymbolicPrim>(capacity: 32, in: &arena.frame)
   var bounds = IngestBounds()
 
-  let opsSpan = op.path.operations.span
-  var currentPoint: Point = .zero
-  var subPathStart: Point = .zero
-  var hasSubPath = false
-  var subPathHasSegments = false
-  var transformedStart: Point = .zero
-  var transformedCurrent: Point = .zero
+  if case .stroke(let stroke) = op.style {
+    struct SBIRStrokeLineWriter: ~Copyable, Writer {
+      let fWidth: Float
+      let fHeight: Float
+      let bounds: UnsafeMutablePointer<IngestBounds>
+      let prims: UnsafeMutablePointer<BumpArray<SymbolicPrim>>
+      let frame: UnsafeMutablePointer<BumpAllocator>
 
-  for idx in opsSpan.indices {
-    switch opsSpan[unchecked: idx] {
-    case .move(let pt):
-      if subPathHasSegments {
-        if currentPoint != subPathStart {
-          appendLinePrim(
-            transformedCurrent, transformedStart, fWidth: fWidth, fHeight: fHeight,
-            bounds: &bounds, prims: &prims, arena: &arena.frame)
-        }
-        subPathHasSegments = false
-      }
-      currentPoint = pt
-      subPathStart = pt
-      transformedStart = xform.apply(pt)
-      transformedCurrent = transformedStart
-      hasSubPath = true
-      continue
-
-    case .line(let pt):
-      if !hasSubPath {
-        subPathStart = currentPoint
-        transformedStart = xform.apply(currentPoint)
-        transformedCurrent = transformedStart
-        hasSubPath = true
-      }
-      let nextT = xform.apply(pt)
-      appendLinePrim(
-        transformedCurrent, nextT, fWidth: fWidth, fHeight: fHeight,
-        bounds: &bounds, prims: &prims, arena: &arena.frame)
-      currentPoint = pt
-      transformedCurrent = nextT
-      subPathHasSegments = true
-
-    case .quad(let pt, let ctrl):
-      if !hasSubPath {
-        subPathStart = currentPoint
-        transformedStart = xform.apply(currentPoint)
-        transformedCurrent = transformedStart
-        hasSubPath = true
-      }
-      let ctrlT = xform.apply(ctrl)
-      let nextT = xform.apply(pt)
-      appendQuadPrim(
-        transformedCurrent, ctrlT, nextT, fWidth: fWidth, fHeight: fHeight,
-        bounds: &bounds, prims: &prims, arena: &arena.frame)
-      currentPoint = pt
-      transformedCurrent = nextT
-      subPathHasSegments = true
-
-    case .cubic(let pt, let c1, let c2):
-      if !hasSubPath {
-        subPathStart = currentPoint
-        transformedStart = xform.apply(currentPoint)
-        transformedCurrent = transformedStart
-        hasSubPath = true
-      }
-      let c1T = xform.apply(c1)
-      let c2T = xform.apply(c2)
-      let nextT = xform.apply(pt)
-      appendCubicPrim(
-        transformedCurrent, c1T, c2T, nextT, fWidth: fWidth, fHeight: fHeight,
-        bounds: &bounds, prims: &prims, arena: &arena.frame)
-      currentPoint = pt
-      transformedCurrent = nextT
-      subPathHasSegments = true
-
-    case .arc(let arc):
-      let arcStart = arc.start
-      if !hasSubPath {
-        subPathStart = arcStart
-        currentPoint = arcStart
-        transformedStart = xform.apply(arcStart)
-        transformedCurrent = transformedStart
-        hasSubPath = true
-      } else if currentPoint != arcStart {
-        let arcStartT = xform.apply(arcStart)
+      @inline(__always)
+      mutating func append(_ line: Line) {
         appendLinePrim(
-          transformedCurrent, arcStartT, fWidth: fWidth, fHeight: fHeight,
-          bounds: &bounds, prims: &prims, arena: &arena.frame)
-        transformedCurrent = arcStartT
+          line.start, line.end, fWidth: fWidth, fHeight: fHeight,
+          bounds: &bounds.pointee, prims: &prims.pointee, arena: &frame.pointee)
       }
-      appendArcPrim(
-        arc, xform: xform, fWidth: fWidth, fHeight: fHeight,
-        bounds: &bounds, prims: &prims, arena: &arena.frame)
-      currentPoint = arc.end
-      transformedCurrent = xform.apply(currentPoint)
-      subPathHasSegments = true
-
-    case .close:
-      if subPathHasSegments {
-        if currentPoint != subPathStart {
-          appendLinePrim(
-            transformedCurrent, transformedStart, fWidth: fWidth, fHeight: fHeight,
-            bounds: &bounds, prims: &prims, arena: &arena.frame)
+    }
+    withUnsafeMutablePointer(to: &bounds) { boundsPtr in
+      withUnsafeMutablePointer(to: &prims) { primsPtr in
+        withUnsafeMutablePointer(to: &arena.frame) { framePtr in
+          var writer = SBIRStrokeLineWriter(
+            fWidth: fWidth, fHeight: fHeight,
+            bounds: boundsPtr, prims: primsPtr, frame: framePtr)
+          op.path.writeStrokedLines(
+            stroke: stroke, transform: op.transform,
+            tolerance: defaultFlattenTolerance, into: &writer)
         }
+      }
+    }
+  } else {
+    let opsSpan = op.path.operations.span
+    var currentPoint: Point = .zero
+    var subPathStart: Point = .zero
+    var hasSubPath = false
+    var subPathHasSegments = false
+    var transformedStart: Point = .zero
+    var transformedCurrent: Point = .zero
+
+    for idx in opsSpan.indices {
+      switch opsSpan[unchecked: idx] {
+      case .move(let pt):
+        if subPathHasSegments {
+          if currentPoint != subPathStart {
+            appendLinePrim(
+              transformedCurrent, transformedStart, fWidth: fWidth, fHeight: fHeight,
+              bounds: &bounds, prims: &prims, arena: &arena.frame)
+          }
+          subPathHasSegments = false
+        }
+        currentPoint = pt
+        subPathStart = pt
+        transformedStart = xform.apply(pt)
+        transformedCurrent = transformedStart
+        hasSubPath = true
+        continue
+
+      case .line(let pt):
+        if !hasSubPath {
+          subPathStart = currentPoint
+          transformedStart = xform.apply(currentPoint)
+          transformedCurrent = transformedStart
+          hasSubPath = true
+        }
+        let nextT = xform.apply(pt)
+        appendLinePrim(
+          transformedCurrent, nextT, fWidth: fWidth, fHeight: fHeight,
+          bounds: &bounds, prims: &prims, arena: &arena.frame)
+        currentPoint = pt
+        transformedCurrent = nextT
+        subPathHasSegments = true
+
+      case .quad(let pt, let ctrl):
+        if !hasSubPath {
+          subPathStart = currentPoint
+          transformedStart = xform.apply(currentPoint)
+          transformedCurrent = transformedStart
+          hasSubPath = true
+        }
+        let ctrlT = xform.apply(ctrl)
+        let nextT = xform.apply(pt)
+        appendQuadPrim(
+          transformedCurrent, ctrlT, nextT, fWidth: fWidth, fHeight: fHeight,
+          bounds: &bounds, prims: &prims, arena: &arena.frame)
+        currentPoint = pt
+        transformedCurrent = nextT
+        subPathHasSegments = true
+
+      case .cubic(let pt, let c1, let c2):
+        if !hasSubPath {
+          subPathStart = currentPoint
+          transformedStart = xform.apply(currentPoint)
+          transformedCurrent = transformedStart
+          hasSubPath = true
+        }
+        let c1T = xform.apply(c1)
+        let c2T = xform.apply(c2)
+        let nextT = xform.apply(pt)
+        appendCubicPrim(
+          transformedCurrent, c1T, c2T, nextT, fWidth: fWidth, fHeight: fHeight,
+          bounds: &bounds, prims: &prims, arena: &arena.frame)
+        currentPoint = pt
+        transformedCurrent = nextT
+        subPathHasSegments = true
+
+      case .arc(let arc):
+        let arcStart = arc.start
+        if !hasSubPath {
+          subPathStart = arcStart
+          currentPoint = arcStart
+          transformedStart = xform.apply(arcStart)
+          transformedCurrent = transformedStart
+          hasSubPath = true
+        } else if currentPoint != arcStart {
+          let arcStartT = xform.apply(arcStart)
+          appendLinePrim(
+            transformedCurrent, arcStartT, fWidth: fWidth, fHeight: fHeight,
+            bounds: &bounds, prims: &prims, arena: &arena.frame)
+          transformedCurrent = arcStartT
+        }
+        appendArcPrim(
+          arc, xform: xform, fWidth: fWidth, fHeight: fHeight,
+          bounds: &bounds, prims: &prims, arena: &arena.frame)
+        currentPoint = arc.end
+        transformedCurrent = xform.apply(currentPoint)
+        subPathHasSegments = true
+
+      case .close:
+        if subPathHasSegments {
+          if currentPoint != subPathStart {
+            appendLinePrim(
+              transformedCurrent, transformedStart, fWidth: fWidth, fHeight: fHeight,
+              bounds: &bounds, prims: &prims, arena: &arena.frame)
+          }
+          subPathHasSegments = false
+        }
+        currentPoint = subPathStart
+        transformedCurrent = transformedStart
+        continue
+      }
+
+      if subPathHasSegments && currentPoint == subPathStart {
         subPathHasSegments = false
       }
-      currentPoint = subPathStart
-      transformedCurrent = transformedStart
-      continue
     }
 
-    if subPathHasSegments && currentPoint == subPathStart {
-      subPathHasSegments = false
+    if subPathHasSegments && currentPoint != subPathStart {
+      appendLinePrim(
+        transformedCurrent, transformedStart, fWidth: fWidth, fHeight: fHeight,
+        bounds: &bounds, prims: &prims, arena: &arena.frame)
     }
-  }
-
-  if subPathHasSegments && currentPoint != subPathStart {
-    appendLinePrim(
-      transformedCurrent, transformedStart, fWidth: fWidth, fHeight: fHeight,
-      bounds: &bounds, prims: &prims, arena: &arena.frame)
   }
 
   let primCount = prims.count

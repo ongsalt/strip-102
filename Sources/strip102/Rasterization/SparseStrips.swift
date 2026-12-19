@@ -59,7 +59,7 @@ struct WorkerContext: ~Copyable, Sendable {
     resetOp(yTileCount: yTileCount)
 
     let lines = scratchArena.buildArray(Line.self, capacity: 256) { writer in
-      op.path.writeLines(transform: op.transform, tolerance: 0.1, into: &writer)
+      op.path.writeLines(style: op.style, transform: op.transform, tolerance: 0.1, into: &writer)
     }
     var tiles = BumpArray<Tile>(capacity: 512, in: &scratchArena)
     let sortedTiles = generateTiles(
@@ -280,8 +280,9 @@ private func generateTiles(
       }
 
       let startsAtTop = yBinnedLine.start.y <= yBinnedLine.end.y
-      let rowTouchesTop =
-        abs((startsAtTop ? yBinnedLine.start.y : yBinnedLine.end.y) - yTop) < 0.00001
+      let lineMinY = min(line.start.y, line.end.y)
+      let lineMaxY = max(line.start.y, line.end.y)
+      let rowTouchesTop = lineMinY <= yTop && lineMaxY > yTop
       var topTileX = Int.min
       if rowTouchesTop {
         let topX = startsAtTop ? xStart : xEnd

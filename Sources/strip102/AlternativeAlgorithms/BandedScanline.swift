@@ -184,6 +184,7 @@ final class BandedScanlineRenderer: @unchecked Sendable {
         workersPtr[thread].scratch.reset()
         let lines = workersPtr[thread].scratch.buildArray(Line.self, capacity: 256) { writer in
           ops[unchecked: i].path.writeLines(
+            style: ops[unchecked: i].style,
             transform: ops[unchecked: i].transform,
             tolerance: defaultFlattenTolerance,
             into: &writer)
