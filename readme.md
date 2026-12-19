@@ -5,34 +5,41 @@ The algorithm is basically [vello cpu](https://github.com/linebender/vello/blob/
 
 
 ## Benchmark
-> Outdated AND UNFAIR
+`tiger.svg` (`900×900` at 1×, `3600×3600` at 4×), 1000 iterations, portable release build (`make compile`), clear + render per frame, **all 227 fills + 78 strokes** (304 `nanosvg` ops).
 
-### This thing (sparse strip, singlethread, no cache)
-```
-bench tiger.svg x1000: total=9.677833s avg=9.678ms
-  min=8.737ms p50=9.122ms p90=11.473ms p99=15.912ms max=21.548ms
-```
+### 1× (`900×900`)
 
-### This thing (banded scanline, singlethread, no cache)
-```
-bench tiger.svg x1000: total=7.428328s avg=7.428ms
-  min=6.897ms p50=7.275ms p90=7.602ms p99=11.048ms max=15.339ms
-```
+| Renderer | Threads | avg | p50 | min | vs Cairo |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **sparse-strip** | MT (8) | **1.118 ms** | 1.110 ms | 0.944 ms | **9.7×** |
+| **banded-scanline** | MT (8) | 1.612 ms | 1.528 ms | 1.290 ms | 6.7× |
+| **sbir** | MT (8) | 1.669 ms | 1.658 ms | 1.321 ms | 6.5× |
+| **sparse-strip** | ST (1) | **5.045 ms** | 4.981 ms | 4.852 ms | **2.16×** |
+| **sbir** | ST (1) | 7.077 ms | 6.963 ms | 6.765 ms | 1.54× |
+| **banded-scanline** | ST (1) | 8.422 ms | 8.388 ms | 8.209 ms | 1.29× |
+| **Cairo** (`bench_cairo.c`, C `-O3` + `nanosvg`) | ST (1) | 10.876 ms | 10.740 ms | 10.306 ms | 1.0× |
 
-### Cairo
-```
-bench tiger.svg x1000: total=13.12967282s, avg=13.129673ms, min=12.002300ms, max=19.617795ms
-```
+### 4× (`3600×3600`, 52 MB RGBA8)
 
-BUT this comparison is unfair cuz we dont even have a proper stroking yet. Advanced brush/paint is also non existent. And cairo also re-tessellates path every frame.
+| Renderer | Threads | avg | p50 | min | vs Cairo |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **sparse-strip** | MT (8) | **10.151 ms** | 9.981 ms | 9.422 ms | **5.0×** |
+| **sbir** | MT (8) | 10.397 ms | 10.120 ms | 8.854 ms | 4.8× |
+| **banded-scanline** | MT (8) | 10.560 ms | 10.483 ms | 9.082 ms | 4.8× |
+| **sparse-strip** | ST (1) | **21.251 ms** | 21.235 ms | 20.082 ms | **2.37×** |
+| **sbir** | ST (1) | 31.905 ms | 31.400 ms | 28.287 ms | 1.58× |
+| **Cairo** (`bench_cairo.c`, C `-O3` + `nanosvg`, ×200) | ST (1) | 50.371 ms | 49.817 ms | 47.352 ms | 1.0× |
+| **banded-scanline** | ST (1) | 52.532 ms | 52.381 ms | 50.327 ms | 0.96× |
+
+*Caveats: Cairo's image backend is single-threaded and resolves stroke self-intersections (for translucent strokes), while `strip102` currently feeds polyline-offset outlines directly into `nonZero` fill and doesn't yet support gradients/clips/blend modes in the rasterizer. On the flip side, Cairo/pixman uses runtime AVX2/SSE assembly while `make compile` targets portable SSE2.*
 
 ### Spec
 
 ```
 CPU: AMD Ryzen 7 7730U (8 cores / 16 threads)
 RAM: 16 GiB
-OS: Fedora Linux 44 (Workstation Edition), kernel 7.0.12-201.fc44.x86_64
-Swift version 6.3.2 (swift-6.3.2-RELEASE)
+OS: Fedora Linux 45 (Workstation Edition), kernel 7.3.6-300.fc45.x86_64
+Swift version 6.4.3 (swift-6.4.3-RELEASE)
 Target: x86_64-unknown-linux-gnu
 ```
 
@@ -46,10 +53,10 @@ Target: x86_64-unknown-linux-gnu
 
 
 ## Todo
+- better stroke expansion
+- better curve flattening
+- lazy tile coverage computation?
 - handle fill rule
-- raster with background color (so no .clear)
-- fast path for rect
-- stroke
-- clip
-- blend/opacity offscreen layer
-- mask
+- fast path for common shape
+- blend mode: item/layer
+- clip/mask/opacity/blend layer
