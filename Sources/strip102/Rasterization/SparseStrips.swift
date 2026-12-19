@@ -212,11 +212,13 @@ struct Strip: @unchecked Sendable, BitwiseCopyable {
   var coverage: UnsafePointer<Float>
 }
 
-/// floor division, so negative coordinates bin into negative tiles instead of
-/// truncating into tile 0
+/// Branchless floor division by `TILE_SIZE`, so negative coordinates bin into negative tiles
+/// instead of truncating into tile 0 (and avoids `libm`'s `floorf@plt` on portable x86-64).
 @inline(__always)
 private func tileIndex(_ v: Float) -> Int {
-  Int((v / Float(TILE_SIZE)).rounded(.down))
+  let s = v * (1.0 / Float(TILE_SIZE))
+  let i = Int(s)
+  return Float(i) > s ? i &- 1 : i
 }
 
 @inline(__always)
@@ -262,7 +264,7 @@ private func generateTiles(
 
     for y in yLo...yHi {
       let yTop = Float(TILE_SIZE * y)
-      let yBinnedLine = line.crop(y: yTop...(yTop + Float(TILE_SIZE)))
+      let yBinnedLine = yStart == yEnd ? line : line.crop(y: yTop...(yTop + Float(TILE_SIZE)))
       if yBinnedLine.isPoint { continue }
 
       let xStart = yBinnedLine.start.x
