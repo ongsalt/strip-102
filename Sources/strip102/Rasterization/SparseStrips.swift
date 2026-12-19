@@ -18,6 +18,8 @@ struct WorkerContext: ~Copyable, Sendable {
   // per-op scratch (rewound in O(1) at the start of each op, chunks stay warm in L1/L2)
   var scratchArena: BumpAllocator
   var rowBackgrounds: UniqueArray<Int>
+  /// Per-row tile counts for bucket-by-y sorting (kept zeroed outside `generateTiles`).
+  var rowCounts: UniqueArray<UInt32>
 
   // per-frame storage (cleared at the end of `rasterize`, keeping capacity)
   var strips: UniqueArray<Strip>
@@ -26,6 +28,7 @@ struct WorkerContext: ~Copyable, Sendable {
   init(coverageChunkBytes: Int = 256 * 1024, scratchChunkBytes: Int = 64 * 1024) {
     self.scratchArena = BumpAllocator(initialChunkBytes: scratchChunkBytes)
     self.rowBackgrounds = UniqueArray(capacity: 256)
+    self.rowCounts = UniqueArray(capacity: 256)
     self.strips = UniqueArray(capacity: 1024)
     self.coverageArena = BumpAllocator(initialChunkBytes: coverageChunkBytes)
   }
@@ -35,6 +38,9 @@ struct WorkerContext: ~Copyable, Sendable {
     guard yTileCount > 0 else { return }
     if rowBackgrounds.count < yTileCount {
       rowBackgrounds.append(copying: repeatElement(0, count: yTileCount - rowBackgrounds.count))
+    }
+    if rowCounts.count < yTileCount {
+      rowCounts.append(copying: repeatElement(0, count: yTileCount - rowCounts.count))
     }
     var full = rowBackgrounds.mutableSpan
     var span = full._mutatingExtracting(0..<yTileCount)
@@ -56,13 +62,14 @@ struct WorkerContext: ~Copyable, Sendable {
       op.path.writeLines(transform: op.transform, tolerance: 0.1, into: &writer)
     }
     var tiles = BumpArray<Tile>(capacity: 512, in: &scratchArena)
-    generateTiles(
+    let sortedTiles = generateTiles(
       lines: lines.span, width: width, height: height,
-      tiles: &tiles, arena: &scratchArena, rowBackgrounds: &rowBackgrounds)
+      tiles: &tiles, arena: &scratchArena,
+      rowBackgrounds: &rowBackgrounds, rowCounts: &rowCounts)
 
     let start = strips.count
     generateStrips(
-      tiles: tiles.span, lines: lines.span, rowBackgrounds: rowBackgrounds.span,
+      tiles: sortedTiles.span, lines: lines.span, rowBackgrounds: rowBackgrounds.span,
       coverageArena: &coverageArena, into: &strips)
     return StripSlice(
       worker: UInt16(workerIndex),
@@ -212,16 +219,34 @@ private func tileIndex(_ v: Float) -> Int {
   Int((v / Float(TILE_SIZE)).rounded(.down))
 }
 
+@inline(__always)
+private func insertionSortTiles(_ ptr: UnsafeMutablePointer<Tile>, count: Int) {
+  for i in 1..<count {
+    let val = ptr[i]
+    let key = val.key
+    var j = i
+    while j > 0 && ptr[j - 1].key > key {
+      ptr[j] = ptr[j - 1]
+      j -= 1
+    }
+    ptr[j] = val
+  }
+}
+
 private func generateTiles(
   lines: Span<Line>,
   width: Int,
   height: Int,
   tiles: inout BumpArray<Tile>,
   arena: inout BumpAllocator,
-  rowBackgrounds: inout UniqueArray<Int>
-) {
+  rowBackgrounds: inout UniqueArray<Int>,
+  rowCounts: inout UniqueArray<UInt32>
+) -> UnsafeBufferPointer<Tile> {
   let xTileCount = (width + TILE_SIZE - 1) / TILE_SIZE
   let yTileCount = (height + TILE_SIZE - 1) / TILE_SIZE
+
+  var minY = Int.max
+  var maxY = -1
 
   for i in lines.indices {
     let line = lines[unchecked: i]
@@ -273,6 +298,10 @@ private func generateTiles(
       xHi = min(xTileCount - 1, xHi)
       guard xLo <= xHi else { continue }
 
+      if y < minY { minY = y }
+      if y > maxY { maxY = y }
+      rowCounts[y] &+= UInt32(xHi - xLo + 1)
+
       let uy = UInt16(y)
       for x in xLo...xHi {
         tiles.append(
@@ -283,7 +312,71 @@ private func generateTiles(
     }
   }
 
-  tiles.sort { $0.key < $1.key }
+  let n = tiles.count
+  guard n > 1 else {
+    if minY <= maxY {
+      for y in minY...maxY { rowCounts[y] = 0 }
+    }
+    return UnsafeBufferPointer(tiles.buffer)
+  }
+
+  if n <= 64 {
+    for y in minY...maxY { rowCounts[y] = 0 }
+    insertionSortTiles(tiles.buffer.baseAddress!, count: n)
+    return UnsafeBufferPointer(tiles.buffer)
+  }
+
+  let rowSpan = maxY - minY + 1
+  if rowSpan > n * 4 {
+    for y in minY...maxY { rowCounts[y] = 0 }
+    tiles.sort { $0.key < $1.key }
+    return UnsafeBufferPointer(tiles.buffer)
+  }
+
+  // 2-pass counting bucket-by-y into an exact-sized flat buffer, then L1-local per-row x sort.
+  let rowOffsets = arena.allocate(Int.self, count: rowSpan + 1)
+  let dst = arena.allocate(Tile.self, count: n)
+  let srcBase = tiles.buffer.baseAddress!
+  let dstBase = dst.baseAddress!
+
+  var sum = 0
+  for r in 0..<rowSpan {
+    let y = minY + r
+    let c = Int(rowCounts[y])
+    rowOffsets[r] = sum
+    rowCounts[y] = UInt32(sum)
+    sum += c
+  }
+  rowOffsets[rowSpan] = sum
+
+  for i in 0..<n {
+    let t = srcBase[i]
+    let y = Int(t.y)
+    let pos = Int(rowCounts[y])
+    rowCounts[y] = UInt32(pos + 1)
+    dstBase[pos] = t
+  }
+
+  for r in 0..<rowSpan {
+    rowCounts[minY + r] = 0
+    let start = rowOffsets[r]
+    let count = rowOffsets[r + 1] - start
+    if count <= 1 { continue }
+    if count == 2 {
+      if dstBase[start].key > dstBase[start + 1].key {
+        let tmp = dstBase[start]
+        dstBase[start] = dstBase[start + 1]
+        dstBase[start + 1] = tmp
+      }
+    } else if count <= 32 {
+      insertionSortTiles(dstBase + start, count: count)
+    } else {
+      var slice = UnsafeMutableBufferPointer(start: dstBase + start, count: count)
+      slice.sort { $0.key < $1.key }
+    }
+  }
+
+  return UnsafeBufferPointer(dst)
 }
 
 private func generateStrips(

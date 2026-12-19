@@ -46,6 +46,8 @@ Target: x86_64-unknown-linux-gnu
 
 
 ## Todo
+- raster with background color (so no .clear)
+- fast path for rect
 - stroke
 - clip
 - blend/opacity offscreen layer
